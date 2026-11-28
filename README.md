@@ -2,7 +2,7 @@
 
 **English summary**
 
-`hidread` is a small Windows tray utility that reads the battery level of ATK-solution 2.4G mice and exposes it through a local HTTP dashboard. It polls the device on a configurable tick, records battery samples and online sessions as CSV files, and derives charge/discharge cycles for battery-life comparison.
+`hidread` is a small Windows tray utility that reads the battery level of ATK-solution 2.4G mice and exposes it through a local HTTP dashboard. It polls the device on a configurable tick, records battery samples and online sessions as CSV files, and derives discharge cycles (unplug → replug) for battery-life comparison.
 
 - Single-file Windows executable (~800 KB), no runtime dependencies.
 - Battery curve, daily online time, weekly heatmap, and charge/discharge cycles.
@@ -26,7 +26,7 @@ hidread 读取 ATK 方案 2.4G 鼠标（VID `373B`，PID `11D9` / `11E7`，HID u
 
 - 按节拍采样电量与有线状态，形成可回看的曲线。
 - 识别使用时段：每日时长、日历周视图、使用时段热力图。
-- 推导充放电周期：满充拔线到电量降到阈值算一次续航。
+- 推导放电周期：拔线到下次插线算一次续航，连续插拔由防抖窗口挡掉。
 - 曲线弹窗支持 1 / 3 / 7 / 30 天切换，时间轴按活跃区间自学习。
 - 业务日口径为 04:00–次日 03:59，凌晨使用归入前一天。
 - 设置页可在线改配置并重启服务，支持 HKCU 开机自启。
@@ -80,7 +80,7 @@ cargo build --release
 | `offline_after_fails` | `2` | 判离线前至少确认几次 |
 | `history_interval_s` | `300` | 稳态写盘间隔 |
 | `data_max_mb` | `200` | 数据目录总量上限 |
-| `cycle_*` | 见示例配置 | 满充阈值、最短充电、终止电量、周期超时 |
+| `cycle_*` | 见示例配置 | 满电出发阈值、插拔防抖、周期超时 |
 | `pids` | `["11D9","11E7"]` | 兼容的 PID 列表 |
 
 开机自启默认关闭，需到设置页「服务」分组手动勾选；只写当前用户注册表，不需要管理员权限。
@@ -93,7 +93,7 @@ cargo build --release
 |---|---|
 | `history-YYYY-MM-DD.csv` | 电量采样曲线：电量、有线状态、链路、读取耗时 |
 | `sessions.csv` | 每次会话一行：起止时间、时长、结束原因 |
-| `cycles.csv` | 充放电周期：满充 → 耗尽 |
+| `cycles.csv` | 放电周期：拔线 → 再插线 |
 | `events-YYYY-MM-DD.csv` | 状态跳变：上线、离线、重启 |
 | `hidread.log` | 无窗口运行时的日志，超过 2 MB 自动重开 |
 

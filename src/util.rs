@@ -29,6 +29,24 @@ pub fn dur_text(secs: i64) -> String {
     }
 }
 
+/// 小时口径：**不换算成天**，`50h51m` / `7h` / `43m`。
+///
+/// 给"在线时长"这类几十小时的量用：`2d02h` 要先在脑子里除一次 24，
+/// 而 `50h51m` 直接就是一个可比的数字。
+pub fn hours_text(secs: i64) -> String {
+    let s = secs.max(0);
+    if s < 3600 {
+        return dur_text(s);
+    }
+    let h = s / 3600;
+    let m = (s % 3600) / 60;
+    if m == 0 {
+        format!("{h}h")
+    } else {
+        format!("{h}h{m:02}m")
+    }
+}
+
 /// 追加一行到 CSV，顺带确保父目录存在。
 pub fn append_line(path: &Path, line: &str) -> Result<()> {
     if let Some(parent) = path.parent() {

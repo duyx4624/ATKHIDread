@@ -26,7 +26,8 @@ pub fn bind(app: &App) -> Result<Server> {
     let server = Server::http(&addr).map_err(|e| anyhow!("监听 {addr} 失败：{e}"))?;
 
     eprintln!(
-        "hidread 已启动：http://{addr}  tick={}s  vid={:04X}  pids={:?}  data={}",
+        "[{}] hidread 已启动：http://{addr}  tick={}s  vid={:04X}  pids={:?}  data={}",
+        Local::now().format("%Y-%m-%d %H:%M:%S"),
         app.cfg.tick_s,
         app.cfg.vid,
         app.cfg.pids.iter().map(|p| format!("{p:04X}")).collect::<Vec<_>>(),
@@ -68,7 +69,14 @@ fn handle(mut request: Request, app: &App) {
     let method = request.method().clone();
 
     let response = if method == Method::Post && route == "/api/config" {
-        if !remote_is_local(&request) {
+        if crate::SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
+            // 重启已排队：这个进程的响应随时可能发不出去，让它明确拒绝，
+            // 而不是把请求吞掉让前端干等
+            json_resp(
+                503,
+                &json!({"ok": false, "error": "服务正在重启，请等页面提示已生效后再保存"}),
+            )
+        } else if !remote_is_local(&request) {
             json_resp(403, &json!({"ok": false, "error": "只允许本机修改配置"}))
         } else if !origin_ok(&request) {
             json_resp(403, &json!({"ok": false, "error": "拒绝跨站请求"}))
@@ -96,7 +104,15 @@ fn handle(mut request: Request, app: &App) {
                 let (code, v) = app.battery_json();
                 json_resp(code, &v)
             }
-            "/health" => json_resp(200, &app.health_json()),
+            "/health" => {
+                // 退场中一律 503：否则老进程在最后几百毫秒回 200，
+                // 前端会以为重启已完成，下一次保存正好砸在将死的进程上
+                if crate::SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
+                    json_resp(503, &json!({"ok": false, "restarting": true}))
+                } else {
+                    json_resp(200, &app.health_json())
+                }
+            }
             "/raw" => json_resp(200, &app.raw_json()),
             "/session" => json_resp(200, &app.session_json()),
             "/sessions" => {
@@ -306,11 +322,16 @@ fn save_config(app: &App, body: &str) -> Body {
 
     match next.save() {
         Ok(path) => {
+            // 先竖牌子再排队：这 700ms 内新到的保存请求会拿到明确的 503，
+            // 而不是被一个即将 exit 的进程静默丢弃
+            crate::SHUTTING_DOWN.store(true, std::sync::atomic::Ordering::SeqCst);
             // 先把响应发回去，再重启，避免浏览器拿到连接重置
             std::thread::spawn(|| {
-                std::thread::sleep(Duration::from_millis(500));
+                std::thread::sleep(Duration::from_millis(700));
                 if let Err(e) = crate::restart() {
                     eprintln!("自动重启失败：{e:#}");
+                    // 没退成就得把牌子摘了，否则服务从此拒收保存
+                    crate::SHUTTING_DOWN.store(false, std::sync::atomic::Ordering::SeqCst);
                 }
             });
             json_resp(
@@ -604,10 +625,10 @@ footer a{color:var(--accent);text-decoration:none;margin-right:10px}
   </div></fieldset>
 
   <fieldset><legend>放电周期</legend><div class="grid">
-    <label>满充判定电量（%）<input type="number" data-key="cycle_full_level" min="1" max="100"></label>
-    <label>最短充电时长（分钟）<input type="number" data-key="cycle_min_charge_min" min="0" max="600">
-      <span class="hint">防电压虚高把短充当满充</span></label>
-    <label>周期结束电量（%）<input type="number" data-key="cycle_end_level" min="0" max="99"></label>
+    <label>满电出发阈值（%）<input type="number" data-key="cycle_full_level" min="1" max="100">
+      <span class="hint">拔线时电量达到此值才记为「满电出发」，只影响标注，不决定周期是否成立</span></label>
+    <label>插拔防抖（分钟）<input type="number" data-key="cycle_debounce_min" min="0" max="120">
+      <span class="hint">插线后短于此间隔又拔线视为手抖；整段周期短于此值直接丢弃，避免连续插拔污染记录</span></label>
     <label>周期超时（小时）<input type="number" data-key="cycle_dead_hours" min="1" max="720">
       <span class="hint">放电周期内超过这么久没有数据就作废（记 unknown_end），避免把跨天的间隔算成一个周期</span></label>
   </div></fieldset>
@@ -656,7 +677,7 @@ function fieldLabel(el){
   const t=node&&node.nodeValue?node.nodeValue.trim():'';
   return t||el.dataset.key;
 }
-const numKeys=new Set(['port','sleep_s','tick_s','offline_after_fails','history_interval_s','data_max_mb','cycle_full_level','cycle_min_charge_min','cycle_end_level','cycle_dead_hours','read_timeout_ms','read_deadline_ms','retries']);
+const numKeys=new Set(['port','sleep_s','tick_s','offline_after_fails','history_interval_s','data_max_mb','cycle_full_level','cycle_debounce_min','cycle_dead_hours','read_timeout_ms','read_deadline_ms','retries']);
 const fields=[...document.querySelectorAll('[data-key]')];
 const $=id=>document.getElementById(id);
 function toast(text,err){const t=$('toast');t.textContent=text;t.className='show'+(err?' err':'');clearTimeout(t._t);t._t=setTimeout(()=>t.className='',4000);}
@@ -717,8 +738,25 @@ async function loadStatus(){
     if(b.link&&b.link.state==='online'){badge.className='badge on';badge.textContent='在线';}
     else{badge.className='badge off';badge.textContent='离线';}
     const cy=b.cycle;
-    $('cycle').textContent=cy?cy.elapsed_text:'--';
-    $('cyc').textContent=cy?('起点 '+cy.start_level+'% · '+cy.quality):'当前无进行中周期';
+    const q={charged:'满电出发',partial:'未充满',estimated:'起点未观测',unknown_end:'结束未知'};
+    if(cy){ $('cycle').innerHTML=cy.elapsed_text+' <small>总时长</small>'; }
+    else { $('cycle').textContent='--'; }
+    if(!cy){
+      $('cyc').textContent='当前无进行中周期';
+      $('cyc').title='';
+    }else{
+      // 主数值是墙钟（含关机/休眠），副标题给"真正在线"的时长，两者差值一眼可见
+      const live='在线 '+cy.online_text;
+      if(cy.pending){
+        $('cyc').innerHTML='已插线待确认<br>'+live+' · '+cy.start_level+'%→'+(cy.end_level==null?'--':cy.end_level)+'%';
+      }else{
+        $('cyc').textContent=live+' · 起点 '+cy.start_level+'%';
+      }
+      const from=new Date(cy.start_at);
+      $('cyc').title='质量：'+(q[cy.quality]||cy.quality)
+        +'；起点 '+(isNaN(from)?cy.start_at:from.toLocaleString('zh-CN',{hour12:false}))
+        +'；失联累计 '+cy.offline_s+' 秒';
+    }
   }catch(e){ $('badge').className='badge off'; $('badge').textContent='服务不可达'; }
 }
 $('f').addEventListener('submit',async e=>{
@@ -741,8 +779,12 @@ $('f').addEventListener('submit',async e=>{
     else body[k]=el.value.trim();
   }
   $('save').disabled=true; $('msg').textContent='保存中…'; $('msg').className='msg';
+  // fetch 默认没有超时：连接被内核接住但没人处理时会永远等下去，
+  // 页面就卡在"保存中"。12 秒足够走完保存 + 一次重启。
+  const ctl=new AbortController();
+  const guard=setTimeout(()=>ctl.abort(),12000);
   try{
-    const r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    const r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:ctl.signal});
     const j=await r.json();
     if(!j.ok){ $('msg').textContent=j.error||'保存失败'; $('msg').className='msg err'; $('save').disabled=false; return; }
     if(!j.restarting){
@@ -757,11 +799,25 @@ $('f').addEventListener('submit',async e=>{
     $('msg').textContent='服务重启中…';
     for(let i=0;i<25;i++){
       await new Promise(r=>setTimeout(r,600));
-      try{ const h=await fetch('/health',{cache:'no-store'}); if(h.ok){ toast('已重启，设置生效'); $('msg').textContent='已生效'; $('save').disabled=false; loadStatus(); return; } }catch(_){}
+      try{
+        const h=await fetch('/health',{cache:'no-store'});
+        if(!h.ok) continue;              // 退场中的老进程会回 503
+        const jh=await h.json();
+        // 第二道保险：uptime 太长的不是新实例
+        if(jh.ok&&typeof jh.uptime_s==='number'&&jh.uptime_s<20){
+          toast('已重启，设置生效'); $('msg').textContent='已生效'; $('save').disabled=false; loadStatus(); return;
+        }
+      }catch(_){}
     }
     toast('服务未在预期时间内恢复，请检查 data/hidread.log',true);
+    $('msg').textContent='重启超时，请刷新页面确认';
     $('save').disabled=false;
-  }catch(err){ $('msg').textContent='请求失败：'+err; $('msg').className='msg err'; $('save').disabled=false; }
+  }catch(err){
+    const timeout=err&&err.name==='AbortError';
+    $('msg').textContent=timeout?'请求超时：设置可能已保存，请刷新页面确认':'请求失败：'+err;
+    $('msg').className='msg err';
+    $('save').disabled=false;
+  }finally{ clearTimeout(guard); }
 });
 // ---------- 缩略图 / 放大 ----------
 let dailyCache=[];

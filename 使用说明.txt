@@ -1,4 +1,4 @@
-hidread 0.2.7
+hidread 0.2.8
 ATK X1 Ultimate 2.0（2.4G）鼠标电量读取与本地 HTTP 桥接
 
 一、运行
@@ -25,7 +25,7 @@ ATK X1 Ultimate 2.0（2.4G）鼠标电量读取与本地 HTTP 桥接
 四、记录了什么
   data\history-YYYY-MM-DD.csv   电量采样曲线（值变化或每 5 分钟一点）
   data\sessions.csv             每次唤醒 / 休眠的会话
-  data\cycles.csv               放电周期（充满拔线 → 电量降到 10%）
+  data\cycles.csv               放电周期（拔线 → 下次插线）
   data\hidread.log              无窗口运行时的日志（超过 2 MB 自动重开）
 
   清理策略：按数据目录总量控制（默认 200 MB，可在设置页改）。

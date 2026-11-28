@@ -7,7 +7,7 @@
 | 状态 | 已实现，维护中 |
 | 变更 | v1.4 审查修复同步：CLI 重定向、`log_file` 生效、周期状态完整持久化、每日时长按天裁剪、`wired_s` 按采样间隔累计、写接口同源校验、HTTP 并发；v1.3 插线实测回填（双 PID + `wired` 确认）、新增会话与每日表（§3.8、§4.10–4.11）；v1.2 放电周期；v1.1 历史与在线状态；v1.0 初版 |
 | 目标产物 | 单文件 `hidread.exe` + 1 个 LiteMonitor 插件 JSON |
-| 参考实现 | `my_devices.py`（仓库根目录，189,819 字节 / 5010 行） |
+| 参考实现 | [EZ2.4G](https://github.com/Ap0LoG1zE/EZ2.4G) 的 `my_devices.py`（189,819 字节 / 5010 行；下文 `my_devices.py:NNN` 均指该文件行号） |
 
 ---
 
@@ -333,66 +333,74 @@ if now - last_tick > 3 * tick_s:
 
 > 如果你要的其实是"它什么时候断过、断了多久"，这套事件日志完全够用；如果你要"这只鼠标累计通电多少小时"，那得靠厂商固件，本项目给不了。
 >
-> 而"一次充满电能用多久"是另一回事——它不需要知道通电时刻，只需要两个可观测的边界：**拔线** 和 **掉到阈值**。见 §3.7。
+> 而"一次充满电能用多久"是另一回事——它不需要知道通电时刻，只需要两个可观测的边界：**拔线** 和 **再插线**。见 §3.7。
 
 ### 3.7 放电周期：回答"一次充满能用多久"
 
-**指标定义**：一次满充续航 = 从**拔线**（`wired` 由 1 变 0，且此前已确认充满）到**电量首次 ≤ `cycle_end_level`** 的墙钟时长。
+**指标定义**：一次放电周期 = 从**拔线**（`wired` 由 1 变 0）到**再次插线**（`wired` 由 0 变 1）的墙钟时长。
 
-这个定义的好处是绕开了所有不可观测的量：不猜开机时刻、不猜真实剩余容量，只认两个协议层能看见的边界事件。
+边界只认插拔线，不认电量。早期版本用「电量 ≤ `cycle_end_level`」收尾，结果是电量见底那一刻周期刚好归档——用户最想知道"这轮撑了多久"的时候，卡片恰好空了。插拔线是协议层直接可见的事实，比电量阈值可靠得多。
 
-**充电判定：不能只看电量**
+**防抖：插拔不能直接当边界用**
 
-因为充电时读数虚高（§1.2），真实 75% 也可能显示成 100%。若只凭 `level ≥ full_level` 就认为"充满"，会把短充错记成满充，把续航均值拉短。因此加一道**充电时长交叉校验**：
+连续插拔（试一下、没插稳、拔错线）会制造一堆几秒钟的假周期，把历史冲成碎渣。所以两边各设一道闸，共用一个参数 `cycle_debounce_min`（默认 5 分钟）：
 
 | 规则 | 含义 |
 |---|---|
-| `wired` 由 0 变 1 时记 `charge_started_at` | 充电区间起点 |
-| 首次出现 `level ≥ cycle_full_level`（默认 100）时记 `charged_at` | 候选充满点 |
-| `charged_at − charge_started_at ≥ cycle_min_charge_min`（默认 20 min） | 才认定真正充满，开周期记 `quality=charged` |
-| 不满足时长条件的拔线 | 记 `quality=partial`，附 `note="charge_too_short"`，不进平均 |
-| 服务启动时已在充电 | 起点记为首次观测，`quality=charged_estimated` |
+| 插线后不足 `cycle_debounce_min` 又拔线 | 判为手抖：撤销这次插线，周期继续计时，起点不变 |
+| 整段周期时长 < `cycle_debounce_min` | 判为误插拔：直接丢弃，不写 CSV |
+| 插线收尾是**延迟确认**的：插线那一刻先挂起，窗口走完才落盘 | 记录的结束时间仍是插线时刻；不必事后回滚已写的行 |
 
 **状态机**
 
 | 当前状态 | 事件 | 动作 |
 |---|---|---|
-| IDLE | `wired` 1→0，且此前已判定充满 | 开新周期，`quality=charged` |
-| IDLE | `wired` 1→0，未判定充满 | `quality=partial`，`note` 区分 `not_full` / `charge_too_short` |
-| IDLE | 服务首次启动时已是 `wired=0` 且 `level ≥ full_level` | 开周期，`quality=charged_estimated`，起点记为首次观测时刻 |
-| CHARGING（`wired=1`） | 首次出现 `level ≥ full_level` | 记 `charged_at`；充电时长 ≥ `cycle_min_charge_min` 时置 `full_confirmed=true` |
-| RUNNING | `level ≤ end_level` 且 `wired=0` | 关周期，落盘 |
-| RUNNING | `wired` 0→1 | 关周期，`quality=interrupted`（没跑完又充上了） |
-| RUNNING | 失联持续 > `cycle_dead_hours`（默认 24） | 关周期，`quality=unknown_end`（可能被关机收纳，不一定是没电） |
-| RUNNING | 服务重启 | 从 `cycle-state.json` 恢复，不中断周期 |
+| RUNNING | `wired` 0→1 | 挂起收尾（`pending_end`），等防抖窗口 |
+| RUNNING | `pending_end` 窗口内又 `wired` 1→0 | 撤销收尾，判为手抖，周期继续 |
+| RUNNING | `pending_end` 窗口走完 | 落盘，`end_at` = 最初的插线时刻 |
+| RUNNING | 失联持续 > `cycle_dead_hours`（默认 24） | 落盘 `quality=unknown_end`（可能被关机收纳，不一定是没电） |
+| IDLE | `wired` 1→0 | 开新周期，起点 = 拔线时刻 |
+| IDLE | 服务首次启动时已是 `wired=0` | 开周期 `quality=estimated`，起点记为首次观测（真实拔线时刻已不可考） |
+| 任意 | 服务重启 | 从 `cycle-state.json` 恢复，含 `pending_end` 与 `charge_started` |
 
 **质量标记与统计口径**
 
+quality 只描述"起点是否满电"，**不再决定周期成不成立**：
+
 | quality | 含义 | 纳入平均 |
 |---|---|---|
-| `charged` | 充满后拔线，跑到阈值 | 是 |
-| `charged_estimated` | 同上，但起点是推测（服务晚于拔线启动） | 是，单独标注 |
-| `partial` | 没充满就拔线 | 否 |
-| `interrupted` | 没跑完又插上线 | 否 |
-| `unknown_end` | 长期失联且未达阈值 | 否 |
+| `charged` | 拔线时电量 ≥ `cycle_full_level` | 是 |
+| `partial` | 拔线时没充满 | 否 |
+| `estimated` | 服务晚于拔线启动，起点是猜的 | 否（旧数据里的 `charged_estimated` 仍按满电计入） |
+| `unknown_end` | 长期失联，结束时间不可知 | 否 |
 
-平均/最佳/最差只对 `charged` 与 `charged_estimated` 计算，且**只取最近 20 个周期**——锂电池容量会衰减，把半年前的数据混进均值没有意义。
+平均/最佳/最差只对 `charged` 计算，且**只取最近 20 个周期**——锂电池容量会衰减，把半年前的数据混进均值没有意义。
 
-**时长口径**：用**墙钟**（`end_at − start_at`），包含 PC 关机与鼠标休眠时段。因为电池在这期间照常放电，若只累计"在线秒数"会系统性低估续航。同时单独记录 `offline_s` 供参考，但不从时长里扣除。
+**两个时长口径**
+
+| 字段 | 口径 | 用途 |
+|---|---|---|
+| `duration_s`（墙钟） | `end_at − start_at`，含 PC 关机与鼠标休眠 | 电池的真实放电跨度——电池在关机时也照常漏电，这才是"这块电池撑了多久" |
+| `online_s`（在线） | 只累计相邻两次成功采样、且间隔 ≤ 两拍的时长；**显示时按小时**（`50h51m`），不换算成天 | "这轮到底用了多久"——排除睡觉、关机、收纳 |
+
+两者差值就是休息时间。卡片主数值显示墙钟，副标题显示在线，一眼能看出"10 天里有 52 小时在真用"。
+
+`offline_s` 单独记录设备失联的累计秒数，供排障参考，不从墙钟里扣除。
 
 **落盘**
 
 | 文件 | 内容 |
 |---|---|
-| `data/cycles.csv` | `cycle_id, start_at, start_unix, start_level, end_at, end_unix, end_level, duration_s, offline_s, charge_min, quality, note` |
-| `data/cycle-state.json` | 进行中的周期（每 tick 原子替换；Windows 上须用 `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`，`std::fs::rename` 在目标已存在时会失败） |
+| `data/cycles.csv` | `cycle_id, start_at, start_unix, start_level, end_at, end_unix, end_level, duration_s, offline_s, charge_min, quality, note, online_s`；`end_level` 不可知时留空，`online_s` 是第 13 列（旧数据没有，按 0 读） |
+| `data/cycle-state.json` | 进行中的周期与 `pending_end`（每 tick 原子替换；Windows 上须用 `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`，`std::fs::rename` 在目标已存在时会失败） |
 
 **已知限制（写进实现注释，不要美化）**
 
-1. 完全依赖 `wired` 标志，而它的语义**尚未实测**（§10 第 1 项）。插一次线就能确认，确认前该功能只能算设计就绪。若 `wired` 不翻转，**不拿"电量突然跳升"当替代信号**——虚高本身就会制造跳升，用它判充电等于自己骗自己，只会污染统计。
-2. `end_level=10%` 是**读数**，不是真实剩余电量；电压法在低段非线性，所以 10% 背后剩多少没人知道。但同一阈值下的周期之间**可比**，这才是"能用多久"要的结论。
-3. 若鼠标直接失联（没来得及报 10%），只能记成 `unknown_end`，不进平均——我不拿它凑数。
+1. 整条链路只依赖 `wired` 标志，而它的语义**尚未实测**（§10 第 1 项）。插一次线就能确认，确认前该功能只能算设计就绪。若 `wired` 不翻转，**不拿"电量突然跳升"当替代信号**——虚高本身就会制造跳升，用它判充电等于自己骗自己，只会污染统计。
+2. 边界精度受采样节拍限制：拔线、插线时刻各有一个 tick 的误差（默认 60 s）。要更准就调小 `tick_s`。
+3. 若鼠标直接失联（没来得及报插线），只能记成 `unknown_end`，不进平均——不拿它凑数。
 4. 长期插线使用（一直 `wired=1`）不会产生任何周期，这是预期行为。
+5. 拔线时电量读数偏高会误记 `charged`：`cycle_full_level` 只是标注，不做时长交叉校验。若发现虚高严重，把它调高到 100 并配合更长的插线确认窗口观察。
 
 ### 3.8 会话记录与每日使用表
 
@@ -510,9 +518,13 @@ if now - last_tick > 3 * tick_s:
 | `link.session_uptime_text` | string | `3h07m` / `12m` / `—`，给插件直接用，免去模板算术 |
 | `link.offline_since` | string \| null | 判定离线的时刻 |
 | `link.consecutive_fails` | int | 连续失败次数，`≥ offline_after_fails` 时转 offline |
-| `cycle` | object \| null | 当前放电周期摘要；无进行中周期时为 `null` |
-| `cycle.elapsed_text` | string | `3d01h`，插件可直接显示，免去模板算术 |
-| `cycle.quality` | string | `charged` / `charged_estimated` / `partial` / `interrupted` / `unknown_end`（§3.7） |
+| `cycle` | object \| null | 当前放电周期摘要；两次插拔之间必有值，只有"插线中"或"从未拔过线"时为 `null` |
+| `cycle.elapsed_text` | string | 墙钟时长 `3d01h`（含关机/休眠），插件可直接显示 |
+| `cycle.online_text` | string | 本周期内设备应答的累计时长，`52h`；与墙钟的差值就是休息/关机时间 |
+| `cycle.start_level` | int | 拔线时电量 |
+| `cycle.end_level` | int \| null | 插线时电量；周期未结束（`pending=false`）或失联收尾时为 `null` |
+| `cycle.pending` | bool | 已插线、正在等防抖窗口确认；此时 `elapsed_text` 已冻结在插线时刻 |
+| `cycle.quality` | string | `charged` / `partial` / `estimated` / `unknown_end`（§3.7） |
 | `raw` | string | 应答帧十六进制（小写、空格分隔），排障用 |
 | `read_ms` | int | 本次成功读取耗时 |
 | `updated_at` | string | RFC3339 本地时间（带偏移） |
@@ -523,11 +535,13 @@ if now - last_tick > 3 * tick_s:
 ### 4.3 `GET /health`
 
 ```json
-{ "ok": true, "version": "0.2.7", "uptime_s": 3120, "present": true,
+{ "ok": true, "version": "0.2.8", "uptime_s": 3120, "present": true,
   "last_age_s": 42, "last_error": null }
 ```
 
 用途：确认服务活着、设备在不在。**不触发刷新**。`last_age_s` 是整数秒。
+
+**退场语义**：一旦决定重启（保存配置或托盘菜单），本进程立刻进入"不再收活"状态，`/health` 改为返回 `503 {"ok": false, "restarting": true}`。这个约定不是装饰——少了它，老进程在退场前的最后几百毫秒仍回 200，前端会误判"重启已完成"并解锁保存按钮，用户紧接着的下一次保存正好砸在一个已经没有 worker 接活的进程上：连接被内核接住却永远等不到响应，页面就卡在"保存中"。
 
 ### 4.4 `GET /raw`
 
@@ -599,14 +613,14 @@ if now - last_tick > 3 * tick_s:
       "duration_s": 592800, "duration_text": "6d20h", "end_level": 9, "quality": "charged" }
   ],
   "stats": { "count": 3, "avg_duration_text": "6d17h",
-             "best": "7d00h", "worst": "6d02h", "window": "最近 20 个合格周期" } }
+             "best": "7d00h", "worst": "6d02h", "window": "最近 20 个满电出发周期" } }
 ```
 
 | 约定 | 说明 |
 |---|---|
 | `history` 排序 | 按 `end_at` 倒序 |
 | `limit` | 默认 10，上限 100 |
-| `stats.count` | 参与统计的周期数（只含 `charged` / `charged_estimated`） |
+| `stats.count` | 参与统计的周期数（只含 `charged`；旧数据的 `charged_estimated` 一并计入） |
 | `stats` 为 null | 还没有任何合格周期时返回 `null`，不返回 0 或伪造值 |
 
 ### 4.10 `GET /sessions?day=2026-11-18`
@@ -643,7 +657,7 @@ if now - last_tick > 3 * tick_s:
 ### 4.12 `GET/POST /api/config` — 设置页
 
 `GET` 返回**持久化配置**（不含 CLI/环境变量覆盖，避免把 `--no-tray` 这类临时开关写进文件）；
-`POST` 接受同名字段的子集，校验通过后写入 exe 同目录 `config.json`，并在 500 ms 后自动重启。
+`POST` 接受同名字段的子集，校验通过后写入 exe 同目录 `config.json`，并在 700 ms 后自动重启。
 
 | 要点 | 说明 |
 |---|---|
@@ -651,7 +665,8 @@ if now - last_tick > 3 * tick_s:
 | 跨站防护 | `Origin` 解析出 host 后**精确比对** `127.0.0.1` / `localhost` / `[::1]`，否则 403。不能用字符串 `contains`：`127.0.0.1.nip.io`、`localhost.evil.com` 都含关键字 |
 | 内容类型 | POST 必须 `Content-Type: application/json`，否则 415。跨站表单发不出这个类型，也就无法用 simple request 绕过浏览器预检 |
 | 写权限 | 只接受来自回环地址的请求。把 `bind` 改成 `0.0.0.0` 后局域网可以读状态，但改配置会得到 403 |
-| 自动重启 | 释放单实例互斥量 → 拉起新进程（带 `HIDREAD_RESTART`，最多等 4 s 拿锁）→ 旧进程退出 |
+| 自动重启 | 写盘成功即置 `SHUTTING_DOWN` → 700 ms 后释放互斥量、拉起新进程（带 `HIDREAD_RESTART`，最多等 4 s 拿锁）→ 旧进程退出 |
+| 退场期拒收 | 置位后 `POST /api/config` 直接回 `503 服务正在重启`，绝不静默吞请求；重启失败会摘牌恢复 |
 | 失败行为 | 400 返回具体原因，**不写文件、不重启** |
 | 生效方式 | 统一"保存即重启"，不做运行时热改，避免半生效的中间态 |
 
@@ -688,9 +703,8 @@ if now - last_tick > 3 * tick_s:
 | `offline_after_fails` | `2` | 失败次数下限。判离线还需同时满足静默 `max(2 × 快探, 30 s)`；设为 1 表示首次失败、静默够久就判 |
 | `history_interval_s` | `300` | 基线写入间隔（值未变化时的兜底采样） |
 | `data_max_mb` | `200` | 数据目录总量上限（16–10240 MB），启动时与每次跨日清理 |
-| `cycle_full_level` | `100` | 充电时达到此值才算"候选充满"（虚高问题见 §3.7） |
-| `cycle_min_charge_min` | `20` | 充电最短时长，不到则判 `partial`，防止虚高误判 |
-| `cycle_end_level` | `10` | 电量 ≤ 此值判定周期结束 |
+| `cycle_full_level` | `100` | 拔线时电量达到此值才记为 `charged`（满电出发），只影响标注与统计口径 |
+| `cycle_debounce_min` | `5` | 插拔防抖：窗口内的二次插拔视为手抖，过短的周期直接丢弃 |
 | `cycle_dead_hours` | `24` | 失联超过此时长判 `unknown_end`，不进平均 |
 | `data_dir` | `data` | **相对路径基于 exe 所在目录**（绿色版：数据全在程序文件夹内，不受启动时 CWD 影响）；CLI `--data-dir` / 环境变量例外，按 CWD 解释；不可写时回退 `%LOCALAPPDATA%\hidread\data` |
 | `log_file` | `null` | 无控制台运行时的日志位置；`null` 表示 `data_dir/hidread.log`。相对路径同样基于 exe 目录；> 2 MB 时在启动阶段重开 |
@@ -923,13 +937,15 @@ GET /battery:
 | 挂起检测 | `gap=600s, tick=60s` → 产出 `host_resume`，`fails` 不累计 |
 | session 恢复 | 从 events 末尾的 `online` 恢复 `session_start_at` |
 | 环形缓冲 | 灌 1500 点后容量仍为 1440，最旧被淘汰 |
-| 周期：充满拔线 | `wired 1→0` + `level=100` → 开 `charged` 周期 |
-| 周期：没充满 | `wired 1→0` + `level=60` → `partial`，不进统计 |
-| 周期：中途插线 | RUNNING + `wired 0→1` → `interrupted` |
+| 周期：拔线开周期 | `wired 1→0` → 开周期，`start_at` = 拔线时刻 |
+| 周期：插线收尾 | `wired 0→1` → 挂起；防抖窗口走完落盘，`duration` 算到插线时刻 |
+| 周期：低电量不打断 | RUNNING + `level=3` → 周期继续，卡片不归零 |
+| 周期：插线手抖 | 插线 2 min 又拔 → `pending` 撤销，周期起点不变 |
+| 周期：误插拔丢弃 | 整段 < `cycle_debounce_min` → 不写 `cycles.csv` |
+| 周期：起点不满 | `wired 1→0` + `level=60` → `partial`，不进统计 |
 | 周期：失联超时 | RUNNING + 25 h 无响应 → `unknown_end` |
-| 周期：达到阈值 | RUNNING + `level=9` → 关周期，写入 `cycles.csv` |
-| 周期：重启恢复 | 存在 `cycle-state.json` → 周期不中断、`cycle_id` 不变 |
-| 统计口径 | 5 个周期里混入 `partial`/`interrupted`，只有 3 个进均值 |
+| 周期：重启恢复 | 存在 `cycle-state.json` → 周期不中断、`cycle_id` 不变、`pending` 不丢 |
+| 统计口径 | 5 个周期里混入 `partial`/`estimated`/`unknown_end`，只有 `charged` 进均值 |
 | 会话终点 | 最后成功 t=100、判定失败 t=160 → `end=100`（不是 160），时长不含多出的 120 s |
 | 会话跨模式 | 产出 `mode_change` 事件 → 会话不切分，`session_id` 不变 |
 | PC 睡眠 | `gap=10min` → 会话在最后一个 tick 收尾，`host_suspend`，睡眠时段不计入在线 |
@@ -955,8 +971,8 @@ GET /battery:
 | 14 | 把 `data_dir` 指向只读目录 | 回退 `%LOCALAPPDATA%`，告警一次，服务照常 |
 | 15 | `/history.csv?days=7` | Excel 直接打开不乱码，多天数据表头只一行 |
 | 16 | 插线充满后拔线 | `/cycles` 出现 `current`，`quality=charged`，`start_level` 为拔线时刻读数（通常 99–100） |
-| 17 | 跑到 10% 以下 | `current` 变 null，`history` 多一条，`duration` 与墙钟一致（含关机时段） |
-| 18 | 中途插线 | 该周期标 `interrupted`，不进入 `stats` |
+| 17 | 跑到 5% 仍不插线 | `current` 继续存在、时长继续涨，不再到阈值就消失 |
+| 18 | 插线充电 | `current.pending=true`，时长冻结；防抖窗口走完后 `history` 多一条 |
 
 ### 9.3 不做的测试
 

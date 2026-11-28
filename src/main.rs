@@ -15,7 +15,7 @@ mod tray;
 mod util;
 
 use std::path::Path;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -269,25 +269,38 @@ fn cmd_cycles(args: &[String]) -> Result<()> {
     let v = app.cycles_json(limit);
 
     if let Some(cur) = v.get("current").filter(|c| !c.is_null()) {
+        let tail = if cur["pending"].as_bool().unwrap_or(false) {
+            "（已插线，待防抖确认）"
+        } else {
+            ""
+        };
         println!(
-            "进行中：{} 起，已放电 {}（起点 {}%）",
+            "进行中：{} 起，已放电 {}（在线 {}，起点 {}%，{}）{tail}",
             short_dt(&cur["start_at"]),
             cur["elapsed_text"].as_str().unwrap_or("-"),
-            cur["start_level"]
+            cur["online_text"].as_str().unwrap_or("-"),
+            cur["start_level"],
+            cur["quality"].as_str().unwrap_or("-")
         );
     } else {
-        println!("当前没有进行中的放电周期");
+        println!("当前没有进行中的放电周期（等下一次拔线开始）");
     }
 
     for c in v["history"].as_array().cloned().unwrap_or_default() {
+        // 失联收尾的周期没有结束电量，显示 — 而不是 0
+        let end = c["end_level"]
+            .as_u64()
+            .map(|x| format!("{x}%"))
+            .unwrap_or_else(|| "—".into());
         println!(
-            "  #{} {} → {}  {:>7}  {}%→{}%  {}",
+            "  #{} {} → {}  {:>7}（在线 {}）  {}%→{}  {}",
             c["cycle_id"],
             short_dt(&c["start_at"]),
             short_dt(&c["end_at"]),
             c["duration_text"].as_str().unwrap_or("-"),
+            c["online_text"].as_str().unwrap_or("-"),
             c["start_level"],
-            c["end_level"],
+            end,
             c["quality"].as_str().unwrap_or("-")
         );
     }
@@ -301,7 +314,7 @@ fn cmd_cycles(args: &[String]) -> Result<()> {
             st["worst"].as_str().unwrap_or("-")
         );
     } else {
-        println!("统计：还没有合格的满充周期");
+        println!("统计：还没有满电出发的周期");
     }
     Ok(())
 }
@@ -525,6 +538,13 @@ fn redirect_output(path: &Path) {
 /// 重启时新进程会等旧进程释放互斥量，所以这里允许等待一小段时间。
 static SINGLETON: AtomicIsize = AtomicIsize::new(0);
 
+/// 已经决定重启：此刻起本进程不再接受写请求，`/health` 也报 503。
+///
+/// 少了这个标志，重启前的最后几百毫秒里 `/health` 仍由老进程回 200，
+/// 前端误判"已重启完成"，用户紧接着的第二次保存就打进正在退出的进程里
+/// —— 请求被内核接住却没人处理，页面永远停在"保存中"。
+pub(crate) static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
 fn restart_wait_ms() -> u64 {
     if std::env::var_os("HIDREAD_RESTART").is_some() {
         4000
@@ -564,6 +584,8 @@ fn acquire_single_instance(wait_ms: u64) -> Result<bool> {
 
 /// 重启自身：释放互斥量 → 拉起新进程（带 `HIDREAD_RESTART`）→ 退出。
 pub(crate) fn restart() -> Result<()> {
+    // 从这一行起对外宣告"我在退场"，避免新请求落到将死的进程上
+    SHUTTING_DOWN.store(true, Ordering::SeqCst);
     let exe = std::env::current_exe().context("定位 exe 失败")?;
     let args: Vec<String> = std::env::args().skip(1).collect();
 

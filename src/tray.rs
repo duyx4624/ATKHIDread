@@ -60,6 +60,8 @@ pub fn run(url: String, notify: bool) -> Result<()> {
             } else if ev.id == restart_id {
                 if let Err(e) = crate::restart() {
                     eprintln!("手动重启失败：{e:#}");
+                    crate::SHUTTING_DOWN
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
                 }
             } else if ev.id == quit_id {
                 std::process::exit(0);

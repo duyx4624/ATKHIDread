@@ -5,8 +5,7 @@
   "offline_after_fails": 2,
   "history_interval_s": 300,
   "cycle_full_level": 100,
-  "cycle_min_charge_min": 20,
-  "cycle_end_level": 10,
+  "cycle_debounce_min": 5,
   "cycle_dead_hours": 24,
   "vid": "373B",
   "pids": [

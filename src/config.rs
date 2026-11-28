@@ -20,9 +20,10 @@ pub struct Config {
     pub history_interval_s: u64,
     /// 数据目录上限（MB）：超过后从最旧的按天文件开始清理
     pub data_max_mb: u64,
+    /// 拔线时电量达到此值才记为「满电出发」，只影响 quality，不影响周期是否成立
     pub cycle_full_level: u8,
-    pub cycle_min_charge_min: u64,
-    pub cycle_end_level: u8,
+    /// 插拔防抖：短于此时长的插线/离电视为误操作，不切分周期
+    pub cycle_debounce_min: u64,
     pub cycle_dead_hours: u64,
     pub vid: u16,
     pub pids: Vec<u16>,
@@ -47,8 +48,7 @@ impl Default for Config {
             history_interval_s: 300,
             data_max_mb: 200,
             cycle_full_level: 100,
-            cycle_min_charge_min: 20,
-            cycle_end_level: 10,
+            cycle_debounce_min: 5,
             cycle_dead_hours: 24,
             vid: DEFAULT_VID,
             pids: vec![WIRELESS_PID, WIRED_PID],
@@ -128,11 +128,8 @@ impl Config {
         if let Some(n) = v.get("cycle_full_level").and_then(Value::as_u64) {
             self.cycle_full_level = n.min(100) as u8;
         }
-        if let Some(n) = v.get("cycle_min_charge_min").and_then(Value::as_u64) {
-            self.cycle_min_charge_min = n;
-        }
-        if let Some(n) = v.get("cycle_end_level").and_then(Value::as_u64) {
-            self.cycle_end_level = n.min(100) as u8;
+        if let Some(n) = v.get("cycle_debounce_min").and_then(Value::as_u64) {
+            self.cycle_debounce_min = n.min(120);
         }
         if let Some(n) = v.get("cycle_dead_hours").and_then(Value::as_u64) {
             self.cycle_dead_hours = n.max(1);
@@ -323,14 +320,9 @@ impl Config {
                 anyhow::bail!("满充判定电量应在 1–100 之间");
             }
         }
-        if let Some(n) = num("cycle_min_charge_min") {
-            if n > 600 {
-                anyhow::bail!("最短充电时长不应超过 600 分钟");
-            }
-        }
-        if let Some(n) = num("cycle_end_level") {
-            if n > 99 {
-                anyhow::bail!("周期结束电量应在 0–99 之间");
+        if let Some(n) = num("cycle_debounce_min") {
+            if n > 120 {
+                anyhow::bail!("插拔防抖不应超过 120 分钟");
             }
         }
         if let Some(n) = num("cycle_dead_hours") {
@@ -430,8 +422,7 @@ impl Config {
             "history_interval_s": self.history_interval_s,
             "data_max_mb": self.data_max_mb,
             "cycle_full_level": self.cycle_full_level,
-            "cycle_min_charge_min": self.cycle_min_charge_min,
-            "cycle_end_level": self.cycle_end_level,
+            "cycle_debounce_min": self.cycle_debounce_min,
             "cycle_dead_hours": self.cycle_dead_hours,
             "vid": format!("{:04X}", self.vid),
             "pids": self.pids.iter().map(|p| format!("{p:04X}")).collect::<Vec<_>>(),
@@ -469,13 +460,10 @@ impl Config {
             anyhow::bail!("数据上限应在 16–10240 MB 之间");
         }
         if self.cycle_full_level == 0 || self.cycle_full_level > 100 {
-            anyhow::bail!("满充判定电量应在 1–100 之间");
+            anyhow::bail!("满电出发阈值应在 1–100 之间");
         }
-        if self.cycle_end_level >= self.cycle_full_level {
-            anyhow::bail!("周期结束阈值必须小于满充阈值");
-        }
-        if self.cycle_min_charge_min > 600 {
-            anyhow::bail!("最短充电时长不应超过 600 分钟");
+        if self.cycle_debounce_min > 120 {
+            anyhow::bail!("插拔防抖不应超过 120 分钟");
         }
         if !(1..=720).contains(&self.cycle_dead_hours) {
             anyhow::bail!("失联判定时长应在 1–720 小时之间");

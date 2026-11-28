@@ -18,7 +18,7 @@
 |---|---|---|
 | `src/` | 全部 Rust 源码 | 否 |
 | `docs/hidread-设计方案.md` | 设计与协议溯源，改动前先读 | 否 |
-| `tools/my_devices.py` | 外部参考实现，协议字段的出处 | 可，但会失去溯源 |
+| `my_devices.py`（本地，未入库） | 外部参考实现，协议字段的出处 | 可，但会失去溯源 |
 | `plugins/` | LiteMonitor 插件（可选） | 可 |
 | `dist/` | 发布包，git 忽略 | 可，重新打包即可 |
 | `data/` | 运行期数据（exe 同级） | 否，删了丢历史 |
@@ -67,7 +67,7 @@ cargo build --release           # 约 11 秒，链接阶段可能再等 1 分钟
 
 - `sessions.csv`：每次会话一行，`session_id,start_at,start_unix,end_at,end_unix,duration_s,end_reason`。
 - `history-YYYY-MM-DD.csv`：按天采样点，`ts,ts_unix,level,wired,link,read_ms`；只在值变化或基线间隔时写。
-- `cycles.csv`：充放电周期。
+- `cycles.csv`：放电周期（拔线 → 下次插线，插拔防抖见 `cycle_debounce_min`）。
 - `events-YYYY-MM-DD.csv`：状态跳变（online/offline/restart）。
 - `config.json`：只放配置；未知键会被忽略，缺项走默认值。
 
