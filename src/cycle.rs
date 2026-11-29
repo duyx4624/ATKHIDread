@@ -1,14 +1,14 @@
-//! 放电周期：一次「拔线 → 再插线」之间的离线续航。
+//! 周期记录：放电周期（拔线 → 再插线）与充电周期（插线 → 再拔线）。
 //!
-//! 边界只认插拔线，不再用电量阈值收尾——电量见底时周期仍在进行，
-//! 卡片上能看到这轮到底跑了多久（旧版到 10% 就归档，恰好是用户最想看的时刻）。
-//!
-//! 防抖（`cycle_debounce_min`）解决「连续插拔污染记录」：
-//! - 插线后不足 N 分钟又拔线 → 判为手抖，撤销这次插线，周期继续计时；
+//! 两者都只认插拔线，不认电量：电量见底时放电周期仍在进行，插着线时充电周期
+//! 也一直在走。防抖（`cycle_debounce_min`）对两个方向都生效：
+//! - 插线后不足 N 分钟又拔线 → 判为手抖，撤销这次插线，放电周期继续计时，
+//!   未满窗口的充电周期一并丢弃；
 //! - 整段周期不足 N 分钟 → 判为误插拔，直接丢弃，不写 CSV。
 //!
-//! 插线收尾是**延迟确认**的：插线那一刻先挂进 `pending_end`，等防抖窗口过去
+//! 插线时放电周期的收尾是**延迟确认**的：先挂进 `pending_end`，等防抖窗口过去
 //! 才落盘，但记录的结束时间仍是插线时刻。这样不必事后回滚已写的 CSV。
+//! 充电周期在拔线那一刻落盘——它与放电周期的起点共用同一次跳变，不需要第二次确认。
 
 use anyhow::Result;
 use chrono::{DateTime, Local};
@@ -17,18 +17,43 @@ use serde_json::{json, Value};
 use crate::config::Config;
 use crate::util;
 
+/// 周期类型。落盘为 CSV 第 14 列，旧行没有这一列，按放电处理。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Discharge,
+    Charge,
+}
+
+impl Kind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Kind::Discharge => "discharge",
+            Kind::Charge => "charge",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Current {
     id: u64,
+    kind: Kind,
     start_at: DateTime<Local>,
-    start_level: u8,
+    /// 起点电量。放电周期必然有值；从旧状态恢复的充电周期不知道插线时读数，为 None
+    start_level: Option<u8>,
     quality: String,
     /// 设备没应答的累计秒数
     offline_s: i64,
     /// 设备应答期间累计的秒数（近似"这轮真正在用多久"）
     online_s: i64,
-    /// 拔线前这次充电持续了多少分钟（在 open 时定格）
+    /// 拔线前这次充电持续了多少分钟（只在放电周期上用，开周期时定格）
     charge_min: i64,
+}
+
+impl Current {
+    /// 到 `end` 为止的墙钟秒数；`end` 早于起点时按 0 处理。
+    fn elapsed_s(&self, end: DateTime<Local>) -> i64 {
+        (end.max(self.start_at) - self.start_at).num_seconds().max(0)
+    }
 }
 
 /// 已插线、等待防抖窗口确认的收尾点。
@@ -36,15 +61,24 @@ struct Current {
 struct PendingEnd {
     /// 插线那一刻（真正的周期终点）
     at: DateTime<Local>,
+    /// 插线前最后一次**无线**读数。插线瞬间设备切到有线模式，读数会因端电压
+    /// 虚高（实测 10% 跳到 40%），拿它当终点会凭空多出 30 个点；拿不到无线
+    /// 读数时才退回插线瞬间的值。
     level: u8,
 }
 
 #[derive(Clone)]
 pub struct CycleStore {
+    /// 进行中的放电周期（插线后防抖窗口内仍在，等确认）
     current: Option<Current>,
+    /// 进行中的充电周期
+    charge: Option<Current>,
     pending_end: Option<PendingEnd>,
-    charge_started: Option<DateTime<Local>>,
+    /// 上一次观测到的插线状态。落盘是为了重启后第一次采样能走对跳变分支：
+    /// 插着线重启、随后拔线，不能误判成"服务晚于拔线启动"
     last_wired: Option<bool>,
+    /// 插线前最后一次无线模式读数。插线瞬间的读数被端电压抬高，不能用来收尾
+    last_unwired_level: Option<u8>,
     last_online: Option<DateTime<Local>>,
     offline_since: Option<DateTime<Local>>,
     next_id: u64,
@@ -54,54 +88,93 @@ impl CycleStore {
     pub fn load(cfg: &Config) -> Self {
         let mut store = Self {
             current: None,
+            charge: None,
             pending_end: None,
-            charge_started: None,
             last_wired: None,
+            last_unwired_level: None,
             last_online: None,
             offline_since: None,
             // 状态文件可能丢（手工删除/异常退出），用 CSV 里的最大 id 兜底，避免重号
             next_id: Self::next_id_from_csv(cfg),
         };
 
-        if let Ok(text) = std::fs::read_to_string(cfg.cycle_state_path()) {
-            if let Ok(v) = serde_json::from_str::<Value>(&text) {
-                if let Some(start_unix) = v.get("start_unix").and_then(Value::as_i64) {
-                    if let Some(at) =
-                        DateTime::from_timestamp(start_unix, 0).map(|t| t.with_timezone(&Local))
-                    {
-                        let id = v.get("id").and_then(Value::as_u64).unwrap_or(1);
-                        store.current = Some(Current {
-                            id,
-                            start_at: at,
-                            start_level: v
-                                .get("start_level")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0) as u8,
-                            quality: v
-                                .get("quality")
-                                .and_then(Value::as_str)
-                                .unwrap_or("partial")
-                                .to_string(),
-                            offline_s: v.get("offline_s").and_then(Value::as_i64).unwrap_or(0),
-                            online_s: v.get("online_s").and_then(Value::as_i64).unwrap_or(0),
-                            charge_min: v.get("charge_min").and_then(Value::as_i64).unwrap_or(0),
-                        });
-                        store.next_id = store.next_id.max(id + 1);
-                    }
-                }
-                // 这几项决定"重启后能不能续上充电计时/插线确认/失联收尾"
-                store.last_online = ts_field(&v, "last_seen_unix");
-                store.charge_started = ts_field(&v, "charge_started_unix");
-                if let Some(p_at) = ts_field(&v, "pending_at_unix") {
-                    store.pending_end = Some(PendingEnd {
-                        at: p_at,
-                        level: v
-                            .get("pending_level")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0) as u8,
-                    });
-                }
+        let Ok(text) = std::fs::read_to_string(cfg.cycle_state_path()) else {
+            return store;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&text) else {
+            return store;
+        };
+
+        if let Some(start_unix) = v.get("start_unix").and_then(Value::as_i64) {
+            if let Some(at) = DateTime::from_timestamp(start_unix, 0).map(|t| t.with_timezone(&Local))
+            {
+                let id = v.get("id").and_then(Value::as_u64).unwrap_or(1);
+                store.current = Some(Current {
+                    id,
+                    kind: Kind::Discharge,
+                    start_at: at,
+                    start_level: v
+                        .get("start_level")
+                        .and_then(Value::as_u64)
+                        .map(|x| x as u8),
+                    quality: v
+                        .get("quality")
+                        .and_then(Value::as_str)
+                        .unwrap_or("partial")
+                        .to_string(),
+                    offline_s: v.get("offline_s").and_then(Value::as_i64).unwrap_or(0),
+                    online_s: v.get("online_s").and_then(Value::as_i64).unwrap_or(0),
+                    charge_min: v.get("charge_min").and_then(Value::as_i64).unwrap_or(0),
+                });
+                store.next_id = store.next_id.max(id + 1);
             }
+        }
+
+        // 充电周期：0.2.9 起有独立 id 与起点电量；旧状态只有 charge_started_unix，
+        // 只能把起点记成第一次观测（quality=estimated），不能凭空补一个电量
+        let charge_start = ts_field(&v, "charge_start_unix")
+            .or_else(|| ts_field(&v, "charge_started_unix"));
+        if let Some(at) = charge_start {
+            let id = v
+                .get("charge_id")
+                .and_then(Value::as_u64)
+                .unwrap_or(store.next_id);
+            store.charge = Some(Current {
+                id,
+                kind: Kind::Charge,
+                start_at: at,
+                start_level: v
+                    .get("charge_start_level")
+                    .and_then(Value::as_u64)
+                    .map(|x| x as u8),
+                quality: v
+                    .get("charge_quality")
+                    .and_then(Value::as_str)
+                    .unwrap_or("estimated")
+                    .to_string(),
+                offline_s: v.get("charge_offline_s").and_then(Value::as_i64).unwrap_or(0),
+                online_s: v.get("charge_online_s").and_then(Value::as_i64).unwrap_or(0),
+                charge_min: 0,
+            });
+            store.next_id = store.next_id.max(id + 1);
+        }
+
+        // 这几项决定"重启后能不能续上充电计时/插线确认/失联收尾"
+        store.last_online = ts_field(&v, "last_seen_unix");
+        store.last_wired = v.get("last_wired").and_then(Value::as_bool);
+        store.last_unwired_level = v
+            .get("last_unwired_level")
+            .and_then(Value::as_u64)
+            .map(|x| x as u8);
+        // 状态自相矛盾（已拔线却还留着充电周期）：多半是上次在写盘中途退出，丢弃
+        if store.last_wired == Some(false) {
+            store.charge = None;
+        }
+        if let Some(p_at) = ts_field(&v, "pending_at_unix") {
+            store.pending_end = Some(PendingEnd {
+                at: p_at,
+                level: v.get("pending_level").and_then(Value::as_u64).unwrap_or(0) as u8,
+            });
         }
 
         store
@@ -122,14 +195,19 @@ impl CycleStore {
     /// 只写周期字段是不够的：`pending_end` 丢了会让一次重启把重插误判成
     /// "还在放电"，`last_seen` 丢了则 `on_offline` 永不收尾。
     fn persist(&self, cfg: &Config) -> Result<()> {
-        if self.current.is_none() && self.pending_end.is_none() && self.charge_started.is_none() {
+        if self.current.is_none()
+            && self.charge.is_none()
+            && self.pending_end.is_none()
+            && self.last_wired.is_none()
+        {
             let _ = std::fs::remove_file(cfg.cycle_state_path());
             return Ok(());
         }
 
         let mut v = json!({
             "last_seen_unix": self.last_online.map(util::unix),
-            "charge_started_unix": self.charge_started.map(util::unix),
+            "last_wired": self.last_wired,
+            "last_unwired_level": self.last_unwired_level,
         });
         if let Some(c) = &self.current {
             v["id"] = json!(c.id);
@@ -141,6 +219,16 @@ impl CycleStore {
             v["online_s"] = json!(c.online_s);
             v["charge_min"] = json!(c.charge_min);
         }
+        if let Some(c) = &self.charge {
+            v["charge_id"] = json!(c.id);
+            v["charge_start_unix"] = json!(util::unix(c.start_at));
+            // 字段名与旧版的 charge_started_unix 区分：旧版只有一个时间戳，
+            // 新版是一整个周期对象，读的时候优先认新名
+            v["charge_start_level"] = json!(c.start_level);
+            v["charge_quality"] = json!(c.quality);
+            v["charge_offline_s"] = json!(c.offline_s);
+            v["charge_online_s"] = json!(c.online_s);
+        }
         if let Some(p) = &self.pending_end {
             v["pending_at_unix"] = json!(util::unix(p.at));
             v["pending_level"] = json!(p.level);
@@ -148,12 +236,21 @@ impl CycleStore {
         util::write_json_atomic(&cfg.cycle_state_path(), &v)
     }
 
+    /// 当前活跃的那个周期：充电中算充电周期，否则算放电周期。
+    fn active_mut(&mut self) -> Option<&mut Current> {
+        if self.charge.is_some() {
+            self.charge.as_mut()
+        } else {
+            self.current.as_mut()
+        }
+    }
+
     pub fn current_json(&self, now: DateTime<Local>, last_level: Option<u8>) -> Value {
         match &self.current {
             Some(c) => {
                 // 已经插线但还在防抖窗口内：时长冻结在插线时刻，别让数字继续空涨
                 let end = self.pending_end.as_ref().map(|p| p.at).unwrap_or(now);
-                let d = (end - c.start_at).num_seconds().max(0);
+                let d = c.elapsed_s(end);
                 let online = c.online_s.min(d);
                 json!({
                     "start_at": util::rfc3339(c.start_at),
@@ -174,6 +271,28 @@ impl CycleStore {
         }
     }
 
+    /// 进行中充电周期的摘要。充电时设备被线供着，基本不会休眠，
+    /// 所以 `online_text` 通常与墙钟几乎相等——这正是"充电时一直在线"的体现。
+    pub fn charge_json(&self, now: DateTime<Local>) -> Value {
+        match &self.charge {
+            Some(c) => {
+                let d = c.elapsed_s(now);
+                let online = c.online_s.min(d);
+                json!({
+                    "start_at": util::rfc3339(c.start_at),
+                    "elapsed_s": d,
+                    "elapsed_text": util::dur_text(d),
+                    "start_level": c.start_level,
+                    "quality": c.quality,
+                    "offline_s": c.offline_s,
+                    "online_s": online,
+                    "online_text": util::hours_text(online),
+                })
+            }
+            None => Value::Null,
+        }
+    }
+
     /// 每个成功采样调用一次。
     pub fn on_sample(
         &mut self,
@@ -185,18 +304,29 @@ impl CycleStore {
         let prev_seen = self.last_online;
         self.last_online = Some(at);
 
+        // 只认无线模式下的读数：插线瞬间设备切到有线，端电压把读数抬高
+        // （实测 10% → 40%），拿它当放电终点或充电起点会多出一截假电量
+        if !wired {
+            self.last_unwired_level = Some(level);
+        }
+
         // 在线时长只累计「上次应答 → 这次应答」的短间隔。
         // 超过两拍说明中间休眠/断连过，那段不算使用；宁少不多。
-        if let (Some(c), Some(prev)) = (self.current.as_mut(), prev_seen) {
-            let step = (at - prev).num_seconds();
-            let cap = (cfg.tick_s as i64 * 2).max(120);
-            if step > 0 && step <= cap {
-                c.online_s += step;
+        //
+        // 只记到当前活跃的那个周期上：插线后防抖窗口内放电与充电两个周期同时
+        // 存在，记两遍会把同一段秒数算成两倍。
+        let cap = (cfg.tick_s as i64 * 2).max(120);
+        if let Some(c) = self.active_mut() {
+            if let Some(prev) = prev_seen {
+                let step = (at - prev).num_seconds();
+                if step > 0 && step <= cap {
+                    c.online_s += step;
+                }
             }
         }
 
         if let Some(t) = self.offline_since.take() {
-            if let Some(c) = self.current.as_mut() {
+            if let Some(c) = self.active_mut() {
                 c.offline_s += (at - t).num_seconds().max(0);
             }
         }
@@ -214,55 +344,62 @@ impl CycleStore {
                 }
             }
         } else if self.pending_end.take().is_some() {
-            // ② 插上又拔了：手抖，撤销收尾，周期继续
+            // ② 插上又拔了：手抖，撤销收尾，放电周期继续；
+            // 这次充电没撑过防抖窗口，充电周期一并丢弃，不计入记录
             jitter = true;
-            // 这次充电没撑过防抖窗口，不该计入 charge_min
-            if let Some(s) = self.charge_started {
-                if (at - s).num_seconds() < grace_s {
-                    self.charge_started = None;
+            if let Some(ch) = &self.charge {
+                if (at - ch.start_at).num_seconds() < grace_s {
+                    self.charge = None;
                 }
             }
-            self.persist(cfg)?;
         }
 
         // ③ 处理跳变
         match (prev, wired) {
-            (Some(false), true) => {
-                // 插线：挂起收尾，等防抖窗口确认
+            // 插线：挂起放电收尾，同时开始充电周期。
+            // 两个边界都取插线前最后一次无线读数，保证放电终点与充电起点一致
+            (Some(false), true) | (None, true) => {
+                let edge_level = self.last_unwired_level.unwrap_or(level);
                 if self.current.is_some() && self.pending_end.is_none() {
-                    self.pending_end = Some(PendingEnd { at, level });
+                    self.pending_end = Some(PendingEnd {
+                        at,
+                        level: edge_level,
+                    });
                 }
-                if self.charge_started.is_none() {
-                    self.charge_started = Some(at);
+                if self.charge.is_none() {
+                    self.start_charge(at, edge_level);
                 }
-                self.persist(cfg)?;
             }
+            // 拔线：先给充电周期收尾（`charge_min` 供放电周期引用），再开放电周期
             (Some(true), false) if !jitter => {
-                // 拔线：开一个新区间，起点就是这一刻
-                let quality = quality_for(cfg, level);
-                // open 内部要把 charge_min 定格，必须排在清 charge_started 之前
-                self.open(cfg, at, level, quality, "unplugged")?;
-                self.charge_started = None;
-                self.persist(cfg)?;
+                let charge_min = self.close_charge(cfg, at, Some(level), "", "unplugged")?;
+                self.open(cfg, at, level, quality_for(cfg, level), "unplugged", charge_min)?;
             }
-            (None, true) => {
-                // 服务启动时已经在充电：本次充电从这时候算起，
-                // 若已有进行中周期，同样挂起收尾（结束时间取首次采样时刻）
-                if self.current.is_some() && self.pending_end.is_none() {
-                    self.pending_end = Some(PendingEnd { at, level });
-                }
-                if self.charge_started.is_none() {
-                    self.charge_started = Some(at);
-                }
-                self.persist(cfg)?;
-            }
+            // 服务晚于拔线启动：没有进行中的周期只能记一个估计起点。
+            // 若状态里还留着充电周期（旧版状态没有 last_wired），先按拔线收尾
             (None, false) => {
-                // 服务晚于拔线启动：没有进行中的周期只能记一个估计起点
-                if self.current.is_none() {
-                    self.open(cfg, at, level, "estimated", "estimated_start")?;
+                if self.charge.is_some() {
+                    let charge_min = self.close_charge(cfg, at, Some(level), "", "unplugged")?;
+                    if self.current.is_none() {
+                        self.open(
+                            cfg,
+                            at,
+                            level,
+                            quality_for(cfg, level),
+                            "unplugged",
+                            charge_min,
+                        )?;
+                    }
+                } else if self.current.is_none() {
+                    self.open(cfg, at, level, "estimated", "estimated_start", 0)?;
                 }
             }
             _ => {}
+        }
+
+        // last_wired 决定重启后第一次采样走哪个分支，跳变时必须落盘
+        if prev != Some(wired) {
+            self.persist(cfg)?;
         }
 
         Ok(())
@@ -283,18 +420,36 @@ impl CycleStore {
             }
         }
 
-        let Some(c) = &self.current else {
+        let dead_s = cfg.cycle_dead_hours as i64 * 3600;
+        let Some(last) = self.last_online else {
             return Ok(());
         };
-        let dead_s = cfg.cycle_dead_hours as i64 * 3600;
-        if let Some(last) = self.last_online {
-            if (at - last).num_seconds() > dead_s {
-                self.close(cfg, last, None, "unknown_end", "no_reply")?;
-            }
-        } else {
-            let _ = c;
+        if (at - last).num_seconds() <= dead_s {
+            return Ok(());
+        }
+
+        if self.charge.is_some() {
+            // 插着线却长时间没应答：多半是被收起来/关机了，结束时间只能取最后应答
+            self.close_charge(cfg, last, None, "unknown_end", "no_reply")?;
+        } else if self.current.is_some() {
+            self.close(cfg, last, None, "unknown_end", "no_reply")?;
         }
         Ok(())
+    }
+
+    fn start_charge(&mut self, at: DateTime<Local>, level: u8) {
+        self.charge = Some(Current {
+            id: self.next_id,
+            kind: Kind::Charge,
+            start_at: at,
+            start_level: Some(level),
+            // 还在充：具体是 full 还是 partial 要等拔线那一刻才知道
+            quality: "charging".to_string(),
+            offline_s: 0,
+            online_s: 0,
+            charge_min: 0,
+        });
+        self.next_id += 1;
     }
 
     fn open(
@@ -304,21 +459,23 @@ impl CycleStore {
         level: u8,
         quality: &str,
         note: &str,
+        charge_min: i64,
     ) -> Result<()> {
         // 防御：理论上不会重叠，真重叠了以新的为准，避免两段周期算同一段时间
         self.current = None;
+        // 起点就用「检测到拔线的那一拍」，不做半拍补偿：
+        // 这样与 history 的 wired 跳变行严格同源，两边对得上账。
+        // session 前移半拍是因为会话往往只有几分钟，各偏一拍占比太大；
+        // 周期动辄数小时，再引入第二套口径只会让两个数据源互相打架。
         let c = Current {
             id: self.next_id,
+            kind: Kind::Discharge,
             start_at: at,
-            start_level: level,
+            start_level: Some(level),
             quality: quality.to_string(),
             offline_s: 0,
             online_s: 0,
-            // 必须在清掉 charge_started 之前定格
-            charge_min: self
-                .charge_started
-                .map(|s| (at - s).num_minutes().max(0))
-                .unwrap_or(0),
+            charge_min,
         };
         self.next_id += 1;
         let _ = note;
@@ -326,7 +483,7 @@ impl CycleStore {
         self.persist(cfg)
     }
 
-    /// 收尾。`forced_quality` 非空时覆盖周期本身的质量（例如 unknown_end）。
+    /// 放电周期收尾。`forced_quality` 非空时覆盖周期本身的质量（例如 unknown_end）。
     /// `end_level` 为 `None` 表示结束电量不可知（失联收尾），CSV 里写空而不是 0——
     /// 0 会被当成"真的耗到 0%"，那是伪造数据。
     fn close(
@@ -341,10 +498,9 @@ impl CycleStore {
             return Ok(());
         };
         let end = at.max(c.start_at);
-        let duration = (end - c.start_at).num_seconds().max(0);
 
         // 太短的插拔不配占一行：连续插拔不该在历史里留下碎渣
-        if duration < cfg.cycle_debounce_min as i64 * 60 {
+        if c.elapsed_s(end) < cfg.cycle_debounce_min as i64 * 60 {
             self.persist(cfg)?;
             return Ok(());
         }
@@ -354,29 +510,53 @@ impl CycleStore {
         } else {
             forced_quality.to_string()
         };
-
-        // 结束电量不可知时留空：写 0 会被误读成"真的耗到 0%"
-        let end_level_text = end_level.map(|v| v.to_string()).unwrap_or_default();
-
-        // online_s 追加在第 13 列，前 12 列的列位保持不变，旧数据照常解析
-        let line = format!(
-            "{},{},{},{},{},{},{},{},{},{},{},{},{}",
-            c.id,
-            util::rfc3339(c.start_at),
-            util::unix(c.start_at),
-            c.start_level,
-            util::rfc3339(end),
-            util::unix(end),
-            end_level_text,
-            duration,
-            c.offline_s,
-            c.charge_min,
-            quality,
-            note,
-            c.online_s
-        );
-        util::append_line(&cfg.cycles_path(), &line)?;
+        util::append_line(
+            &cfg.cycles_path(),
+            &row_line(&c, end, end_level, &quality, note),
+        )?;
         self.persist(cfg)
+    }
+
+    /// 充电周期收尾，返回这次充电的分钟数（给紧随其后的放电周期当 `charge_min`）。
+    fn close_charge(
+        &mut self,
+        cfg: &Config,
+        at: DateTime<Local>,
+        end_level: Option<u8>,
+        forced_quality: &str,
+        note: &str,
+    ) -> Result<i64> {
+        let Some(c) = self.charge.take() else {
+            return Ok(0);
+        };
+        let end = at.max(c.start_at);
+        let duration = c.elapsed_s(end);
+
+        if duration < cfg.cycle_debounce_min as i64 * 60 {
+            return Ok(0);
+        }
+
+        // 充电周期的质量只描述"充到没充到满"：
+        // full / partial / estimated（起点未观测）/ unknown_end（失联收尾）。
+        // 刻意不复用 charged，免得混进只统计放电周期的平均值里。
+        let quality = if !forced_quality.is_empty() {
+            forced_quality.to_string()
+        } else if c.start_level.is_none() {
+            "estimated".to_string()
+        } else if end_level
+            .map(|v| v >= cfg.cycle_full_level)
+            .unwrap_or(false)
+        {
+            "full".to_string()
+        } else {
+            "partial".to_string()
+        };
+
+        util::append_line(
+            &cfg.cycles_path(),
+            &row_line(&c, end, end_level, &quality, note),
+        )?;
+        Ok((duration / 60).max(0))
     }
 
     /// 历史周期（按结束时间倒序）。
@@ -386,10 +566,12 @@ impl CycleStore {
             .filter(|r| r.len() >= 12 && r[0] != "cycle_id")
             .filter_map(|r| {
                 let duration = r[7].parse::<i64>().ok()?;
-                // 旧数据没有第 13 列，按 0 处理
+                // 旧数据没有第 13 列，按 0 处理；没有第 14 列，按放电处理
                 let online = r.get(12).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+                let kind = r.get(13).map(|s| s.as_str()).unwrap_or("discharge");
                 Some(json!({
                     "cycle_id": r[0].parse::<u64>().ok()?,
+                    "kind": kind,
                     "start_at": r[1],
                     "end_at": r[4],
                     "start_level": r[3].parse::<u8>().ok(),
@@ -411,14 +593,16 @@ impl CycleStore {
         rows
     }
 
-    /// 只统计「满电出发」的周期，且只看最近 20 个。
+    /// 只统计「满电出发」的放电周期，且只看最近 20 个。
     ///
     /// 起点不满的（partial）、起点靠猜的（estimated）、结束不可知的（unknown_end）
     /// 都不进平均——它们的时长天然偏短或偏长，混进来只会让续航数字失真。
+    /// 充电周期同样不进：它的时长取决于你什么时候拔线，与电池续航无关。
     pub fn stats(cfg: &Config) -> Value {
         let durations: Vec<i64> = util::read_rows(&cfg.cycles_path())
             .into_iter()
             .filter(|r| r.len() >= 12 && r[0] != "cycle_id")
+            .filter(|r| r.get(13).map(|k| k != "charge").unwrap_or(true))
             // charged_estimated 是旧版本留下的满电估计起点，仍然按满电看待
             .filter(|r| r[10] == "charged" || r[10] == "charged_estimated")
             .filter_map(|r| r[7].parse::<i64>().ok())
@@ -443,6 +627,36 @@ impl CycleStore {
     }
 }
 
+/// 一行 CSV。第 14 列 kind 是后加的，前 13 列的列位保持不变，旧数据照常解析。
+fn row_line(
+    c: &Current,
+    end: DateTime<Local>,
+    end_level: Option<u8>,
+    quality: &str,
+    note: &str,
+) -> String {
+    // 电量不可知时留空：写 0 会被误读成"真的耗到 0%"
+    let start_level = c.start_level.map(|v| v.to_string()).unwrap_or_default();
+    let end_level = end_level.map(|v| v.to_string()).unwrap_or_default();
+    format!(
+        "{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+        c.id,
+        util::rfc3339(c.start_at),
+        util::unix(c.start_at),
+        start_level,
+        util::rfc3339(end),
+        util::unix(end),
+        end_level,
+        c.elapsed_s(end),
+        c.offline_s,
+        c.charge_min,
+        quality,
+        note,
+        c.online_s,
+        c.kind.as_str(),
+    )
+}
+
 fn quality_for(cfg: &Config, level: u8) -> &'static str {
     if level >= cfg.cycle_full_level {
         "charged"
@@ -465,7 +679,8 @@ mod tests {
 
     fn cfg(name: &str) -> Config {
         let mut c = Config::default();
-        c.data_dir = std::env::temp_dir().join(format!("hidread-cycle-{}-{name}", std::process::id()));
+        c.data_dir =
+            std::env::temp_dir().join(format!("hidread-cycle-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&c.data_dir);
         std::fs::create_dir_all(&c.data_dir).unwrap();
         c
@@ -473,6 +688,15 @@ mod tests {
 
     fn t(h: u32, m: u32) -> DateTime<Local> {
         Local.with_ymd_and_hms(2026, 11, 18, h, m, 0).unwrap()
+    }
+
+    /// 按类型取行；旧行没有 kind 列，视为放电
+    fn rows(c: &Config, kind: &str) -> Vec<Vec<String>> {
+        util::read_rows(&c.cycles_path())
+            .into_iter()
+            .filter(|r| !r.is_empty() && r[0] != "cycle_id")
+            .filter(|r| r.get(13).map(|k| k == kind).unwrap_or(kind == "discharge"))
+            .collect()
     }
 
     #[test]
@@ -504,17 +728,104 @@ mod tests {
             "10h00m",
             "插线后时长应冻结在插线时刻"
         );
-        assert!(util::read_rows(&c.cycles_path()).is_empty(), "确认前不写 CSV");
+        assert!(rows(&c, "discharge").is_empty(), "确认前不写放电记录");
 
         // 防抖窗口走完才落盘
         s.on_sample(&c, t(20, 5), 3, true).unwrap();
         assert!(s.current_json(t(20, 6), Some(3)).is_null());
 
-        let rows = util::read_rows(&c.cycles_path());
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0][7], "36000", "10:00→20:00 应为 10 小时");
-        assert_eq!(rows[0][10], "charged");
-        assert_eq!(rows[0][11], "plugged_in");
+        let discharge = rows(&c, "discharge");
+        assert_eq!(discharge.len(), 1);
+        assert_eq!(discharge[0][7], "36000", "10:00→20:00 应为 10 小时");
+        assert_eq!(discharge[0][10], "charged");
+        assert_eq!(discharge[0][11], "plugged_in");
+        assert_eq!(discharge[0][9], "60", "9:00→10:00 的充电应记为 60 分钟");
+    }
+
+    #[test]
+    fn plug_end_level_uses_last_wireless_reading() {
+        let c = cfg("inflated-plug");
+        let mut s = CycleStore::load(&c);
+
+        s.on_sample(&c, t(9, 0), 100, true).unwrap(); // 启动即充电
+        s.on_sample(&c, t(10, 0), 100, false).unwrap(); // 拔线，放电从 100% 开始
+        s.on_sample(&c, t(19, 0), 10, false).unwrap(); // 用到 10%
+        s.on_sample(&c, t(20, 0), 40, true).unwrap(); // 插线瞬间跳到 40%（虚高）
+
+        // 防抖窗口内卡片就该显示真实终点，而不是插线瞬间的读数
+        assert_eq!(
+            s.current_json(t(20, 1), Some(40))["end_level"],
+            10,
+            "插线瞬间的读数不能当放电终点"
+        );
+
+        s.on_sample(&c, t(20, 5), 45, true).unwrap(); // 防抖确认
+
+        let discharge = rows(&c, "discharge");
+        assert_eq!(
+            discharge[0][6], "10",
+            "结束电量应取插线前最后一次无线读数"
+        );
+
+        s.on_sample(&c, t(21, 0), 100, false).unwrap(); // 充满拔线
+        let charge = rows(&c, "charge");
+        // 第一段是 9:00→10:00 的充电，最后一段才是插线后这轮
+        let last = charge.last().expect("应写入充电周期");
+        assert_eq!(last[3], "10", "充电起点应与放电终点一致，不用虚高值");
+        assert_eq!(last[6], "100");
+    }
+
+    #[test]
+    fn charge_cycle_is_recorded_on_unplug() {
+        let c = cfg("charge-record");
+        let mut s = CycleStore::load(&c);
+
+        s.on_sample(&c, t(9, 0), 5, true).unwrap(); // 插线时只剩 5%
+        s.on_sample(&c, t(9, 30), 60, true).unwrap();
+
+        let ch = s.charge_json(t(9, 30));
+        assert_eq!(ch["elapsed_text"], "30m", "充电中应能显示已经充了多久");
+        assert_eq!(ch["start_level"], 5);
+        assert!(s.current_json(t(9, 30), Some(60)).is_null(), "此时没有放电周期");
+
+        s.on_sample(&c, t(10, 0), 100, false).unwrap(); // 充满后拔线
+
+        let charge = rows(&c, "charge");
+        assert_eq!(charge.len(), 1);
+        assert_eq!(charge[0][1], util::rfc3339(t(9, 0)));
+        assert_eq!(charge[0][4], util::rfc3339(t(10, 0)));
+        assert_eq!(charge[0][7], "3600");
+        assert_eq!(charge[0][10], "full", "拔线时已满电");
+        assert_eq!(charge[0][13], "charge");
+
+        let discharge = rows(&c, "discharge");
+        assert!(discharge.is_empty(), "拔线后放电周期才开始，尚未落盘");
+        assert_eq!(s.current_json(t(10, 1), Some(100))["start_level"], 100);
+
+        // 再插线并等防抖确认：这条放电周期要把刚才 60 分钟的充电写进 charge_min
+        s.on_sample(&c, t(11, 0), 100, true).unwrap();
+        s.on_sample(&c, t(11, 5), 100, true).unwrap();
+        let discharge = rows(&c, "discharge");
+        assert_eq!(discharge.len(), 1);
+        assert_eq!(discharge[0][9], "60", "充电 60 分钟应折算进放电记录");
+        assert_eq!(
+            s.charge_json(t(11, 6))["start_at"],
+            util::rfc3339(t(11, 0)),
+            "插回线后又开始一轮新的充电周期"
+        );
+    }
+
+    #[test]
+    fn charge_ends_partial_when_unplugged_early() {
+        let c = cfg("charge-partial");
+        let mut s = CycleStore::load(&c);
+        s.on_sample(&c, t(9, 0), 10, true).unwrap();
+        s.on_sample(&c, t(9, 40), 55, false).unwrap(); // 只充到 55%
+
+        let charge = rows(&c, "charge");
+        assert_eq!(charge.len(), 1);
+        assert_eq!(charge[0][10], "partial");
+        assert_eq!(charge[0][6], "55", "结束电量应是拔线那一刻的读数");
     }
 
     #[test]
@@ -533,9 +844,13 @@ mod tests {
         s.on_sample(&c, t(20, 0), 20, true).unwrap();
         s.on_sample(&c, t(20, 5), 20, true).unwrap();
 
-        let rows = util::read_rows(&c.cycles_path());
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0][7], "36000", "抖动不能把 10 小时切成两段");
+        let discharge = rows(&c, "discharge");
+        assert_eq!(discharge.len(), 1);
+        assert_eq!(discharge[0][7], "36000", "抖动不能把 10 小时切成两段");
+        assert!(
+            rows(&c, "charge").is_empty(),
+            "2 分钟的手抖插线不该留下充电记录"
+        );
     }
 
     #[test]
@@ -549,8 +864,8 @@ mod tests {
         s.on_sample(&c, t(11, 8), 100, true).unwrap(); // 防抖窗口确认
 
         assert!(
-            util::read_rows(&c.cycles_path()).is_empty(),
-            "3 分钟的误插拔不该写进历史"
+            rows(&c, "discharge").is_empty(),
+            "3 分钟的误插拔不该写进放电历史"
         );
         assert!(s.current_json(t(11, 9), None).is_null());
     }
@@ -583,13 +898,69 @@ mod tests {
         );
 
         s2.on_sample(&c, t(20, 6), 5, true).unwrap();
-        let rows = util::read_rows(&c.cycles_path());
-        assert_eq!(rows.len(), 1);
+        let discharge = rows(&c, "discharge");
+        assert_eq!(discharge.len(), 1);
         assert_eq!(
-            rows[0][5],
+            discharge[0][5],
             util::unix(t(20, 0)).to_string(),
             "结束时间应是最初的插线时刻"
         );
+    }
+
+    #[test]
+    fn charge_survives_restart() {
+        let c = cfg("charge-restart");
+        let mut s = CycleStore::load(&c);
+        s.on_sample(&c, t(9, 0), 20, true).unwrap();
+
+        let mut s2 = CycleStore::load(&c);
+        let ch = s2.charge_json(t(9, 30));
+        assert_eq!(ch["start_at"], util::rfc3339(t(9, 0)), "重启后充电起点不能重算");
+        assert_eq!(ch["start_level"], 20);
+
+        // 重启后拔线：不能因为"第一次采样"就误判成 estimated 放电
+        s2.on_sample(&c, t(10, 0), 100, false).unwrap();
+        let charge = rows(&c, "charge");
+        assert_eq!(charge.len(), 1);
+        assert_eq!(charge[0][7], "3600");
+        assert_eq!(s2.current_json(t(10, 1), Some(100))["quality"], "charged");
+    }
+
+    #[test]
+    fn legacy_charge_started_state_still_loads() {
+        let c = cfg("legacy-charge");
+        // 0.2.8 的状态文件只有 charge_started_unix，没有 id / 起点电量
+        let v = json!({
+            "last_seen_unix": util::unix(t(9, 0)),
+            "charge_started_unix": util::unix(t(9, 0)),
+        });
+        util::write_json_atomic(&c.cycle_state_path(), &v).unwrap();
+
+        let mut s = CycleStore::load(&c);
+        let ch = s.charge_json(t(9, 30));
+        assert_eq!(ch["start_at"], util::rfc3339(t(9, 0)));
+        assert!(ch["start_level"].is_null(), "旧状态没有起点电量，不能瞎猜");
+
+        s.on_sample(&c, t(10, 0), 100, false).unwrap();
+        let charge = rows(&c, "charge");
+        assert_eq!(charge.len(), 1);
+        assert_eq!(charge[0][10], "estimated");
+        assert_eq!(charge[0][3], "", "起点电量未知就留空");
+    }
+
+    #[test]
+    fn charge_online_time_counts_while_charging() {
+        let c = cfg("charge-online");
+        let mut s = CycleStore::load(&c);
+
+        s.on_sample(&c, t(9, 0), 40, true).unwrap();
+        for step in [30, 60, 90] {
+            s.on_sample(&c, t(9, 0) + ChronoDuration::seconds(step), 41, true)
+                .unwrap();
+        }
+        let ch = s.charge_json(t(9, 2));
+        assert_eq!(ch["online_s"], 90, "充电时鼠标一直在线，3×30s 应全部计入");
+        assert_eq!(ch["offline_s"], 0);
     }
 
     #[test]
@@ -604,33 +975,51 @@ mod tests {
         s.on_offline(&c, t(11, 0) + ChronoDuration::hours(25))
             .unwrap();
 
-        let rows = util::read_rows(&c.cycles_path());
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0][10], "unknown_end");
+        let discharge = rows(&c, "discharge");
+        assert_eq!(discharge.len(), 1);
+        assert_eq!(discharge[0][10], "unknown_end");
     }
 
     #[test]
-    fn stats_only_count_charged_cycles() {
+    fn long_offline_closes_charge_as_unknown_end() {
+        let c = cfg("offline-charge");
+        let mut s = CycleStore::load(&c);
+        s.on_sample(&c, t(9, 0), 30, true).unwrap();
+        s.on_sample(&c, t(9, 30), 60, true).unwrap();
+
+        s.on_offline(&c, t(9, 30) + ChronoDuration::hours(25))
+            .unwrap();
+
+        let charge = rows(&c, "charge");
+        assert_eq!(charge.len(), 1);
+        assert_eq!(charge[0][10], "unknown_end");
+        assert_eq!(charge[0][6], "", "结束电量不可知时留空");
+        assert!(s.charge_json(t(9, 30) + ChronoDuration::hours(25)).is_null());
+    }
+
+    #[test]
+    fn stats_only_count_charged_discharges() {
         let c = cfg("stats");
-        let header = "cycle_id,start_at,start_unix,start_level,end_at,end_unix,end_level,duration_s,offline_s,charge_min,quality,note";
+        let header = "cycle_id,start_at,start_unix,start_level,end_at,end_unix,end_level,duration_s,offline_s,charge_min,quality,note,online_s,kind";
         util::append_line(&c.cycles_path(), header).unwrap();
-        for (i, (dur, q)) in [
-            (100_000, "charged"),
-            (50_000, "partial"),
-            (80_000, "unknown_end"),
+        for (i, (dur, q, kind)) in [
+            (100_000, "charged", "discharge"),
+            (50_000, "partial", "discharge"),
+            (80_000, "unknown_end", "discharge"),
+            (3_600, "full", "charge"),
         ]
         .iter()
         .enumerate()
         {
             util::append_line(
                 &c.cycles_path(),
-                &format!("{i},x,0,100,y,0,10,{dur},0,30,{q},ok"),
+                &format!("{i},x,0,100,y,0,10,{dur},0,30,{q},ok,0,{kind}"),
             )
             .unwrap();
         }
 
         let st = CycleStore::stats(&c);
-        assert_eq!(st["count"], 1, "只有满电出发的周期参与统计");
+        assert_eq!(st["count"], 1, "只统计满电出发的放电周期");
         assert_eq!(st["avg_duration_text"], util::dur_text(100_000));
     }
 
@@ -648,8 +1037,10 @@ mod tests {
         assert_eq!(cur["start_at"], util::rfc3339(t(10, 0)));
         assert_eq!(cur["elapsed_text"], "1h00m");
 
-        let rows = util::read_rows(&c.cycles_path());
-        assert!(rows.is_empty(), "进行中周期不应提前落盘");
+        assert!(
+            rows(&c, "discharge").is_empty(),
+            "进行中周期不应提前落盘"
+        );
     }
 
     #[test]
@@ -687,31 +1078,42 @@ mod tests {
         s.on_offline(&c, t(11, 0) + ChronoDuration::hours(25))
             .unwrap();
 
-        let rows = util::read_rows(&c.cycles_path());
-        assert_eq!(rows[0][6], "", "结束电量不可知时留空，写 0 是伪造数据");
+        let discharge = rows(&c, "discharge");
+        assert_eq!(
+            discharge[0][6], "",
+            "结束电量不可知时留空，写 0 是伪造数据"
+        );
 
         let h = CycleStore::history(&c, 10);
-        assert!(h[0]["end_level"].is_null());
+        let row = h.iter().find(|r| r["kind"] == "discharge").unwrap();
+        assert!(row["end_level"].is_null());
     }
 
     #[test]
-    fn history_reads_online_column() {
+    fn history_reads_online_and_kind_columns() {
         let c = cfg("history-online");
         util::append_line(
             &c.cycles_path(),
-            "cycle_id,start_at,start_unix,start_level,end_at,end_unix,end_level,duration_s,offline_s,charge_min,quality,note,online_s",
+            "cycle_id,start_at,start_unix,start_level,end_at,end_unix,end_level,duration_s,offline_s,charge_min,quality,note,online_s,kind",
         )
         .unwrap();
         util::append_line(
             &c.cycles_path(),
-            "1,x,0,100,y,0,20,36000,0,30,charged,plugged_in,12345",
+            "1,x,0,100,y,0,20,36000,0,30,charged,plugged_in,12345,discharge",
+        )
+        .unwrap();
+        util::append_line(
+            &c.cycles_path(),
+            "2,x,0,5,y,0,100,3600,0,0,full,unplugged,3600,charge",
         )
         .unwrap();
 
-        let h = CycleStore::history(&c, 1);
-        assert_eq!(h[0]["online_s"], 12345);
-        assert_eq!(h[0]["online_text"], util::hours_text(12345));
-        assert_eq!(h[0]["end_level"], 20);
+        let h = CycleStore::history(&c, 2);
+        assert_eq!(h[0]["kind"], "charge", "最新一条是充电周期");
+        assert_eq!(h[0]["online_text"], util::hours_text(3600));
+        assert_eq!(h[1]["online_s"], 12345);
+        assert_eq!(h[1]["end_level"], 20);
+        assert_eq!(h[1]["kind"], "discharge");
     }
 
     #[test]
@@ -726,7 +1128,7 @@ mod tests {
     }
 
     #[test]
-    fn old_rows_without_online_column_still_parse() {
+    fn old_rows_without_new_columns_still_parse() {
         let c = cfg("old-csv");
         util::append_line(
             &c.cycles_path(),
@@ -741,5 +1143,6 @@ mod tests {
 
         let h = CycleStore::history(&c, 1);
         assert_eq!(h[0]["online_s"], 0, "旧行没有第 13 列，按 0 处理");
+        assert_eq!(h[0]["kind"], "discharge", "旧行没有第 14 列，按放电处理");
     }
 }

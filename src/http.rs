@@ -545,6 +545,11 @@ footer a{color:var(--accent);text-decoration:none;margin-right:10px}
 .mini th{text-align:left;color:#8b98a5;font-weight:500;padding:2px 4px;border-bottom:1px solid var(--line);white-space:nowrap}
 .mini td{padding:3px 4px;border-bottom:1px solid #f4f7fa;white-space:nowrap}
 .mini td.n{font-variant-numeric:tabular-nums}
+.cyc-wrap{overflow-x:auto}
+.panel.cycles{grid-column:1/-1;cursor:default}
+.tag{display:inline-block;font-size:11px;line-height:1.5;padding:0 6px;border-radius:6px;white-space:nowrap}
+.tag.d{background:#e8f1fa;color:var(--accent)}
+.tag.c{background:#fdf1e3;color:#ba7517}
 .legend-heat{font-size:11px;color:#8b98a5;margin-top:8px;display:flex;align-items:center;gap:2px;flex-wrap:wrap}
 .legend-heat i{width:9px;height:9px;border-radius:2px;display:inline-block;margin:0 3px 0 8px}
 .heat-sum{font-size:12px;color:var(--sub);margin-top:10px;border-top:1px solid var(--line);padding-top:8px}
@@ -575,7 +580,7 @@ footer a{color:var(--accent);text-decoration:none;margin-right:10px}
     <div class="bar"><i id="bar"></i></div><div class="s" id="bstate">--</div></div>
   <div class="card"><div class="k">模式</div><div class="v" id="mode" style="font-size:20px">--</div><div class="s" id="dev">--</div></div>
   <div class="card"><div class="k">本次在线</div><div class="v" id="uptime" style="font-size:20px">--</div><div class="s" id="since">--</div></div>
-  <div class="card"><div class="k">放电周期</div><div class="v" id="cycle" style="font-size:20px">--</div><div class="s" id="cyc">--</div></div>
+  <div class="card"><div class="k" id="cycle-k">放电周期</div><div class="v" id="cycle" style="font-size:20px">--</div><div class="s" id="cyc">--</div></div>
 </section>
 
 <section class="panels">
@@ -592,6 +597,14 @@ footer a{color:var(--accent);text-decoration:none;margin-right:10px}
     <div class="ph"><span>每日使用</span><a class="more" href="#" data-zoom="daily">双击放大</a></div>
     <table class="mini"><thead><tr><th>日期</th><th>在线</th><th>首次</th><th>末次</th></tr></thead>
       <tbody id="daily-body"><tr><td colspan="4" style="color:#8b98a5">加载中…</td></tr></tbody></table>
+  </div>
+  <div class="panel cycles">
+    <div class="ph"><span>周期记录 · 最近 10 个（放电 / 充电）</span><a class="more" href="#" data-zoom="cycles">查看全部</a></div>
+    <div class="cyc-wrap"><table class="mini">
+      <thead><tr><th>类型</th><th>开始</th><th>结束</th><th>时长</th><th>在线</th><th>电量</th><th>质量</th></tr></thead>
+      <tbody id="cycle-body"><tr><td colspan="7" style="color:#8b98a5">加载中…</td></tr></tbody>
+    </table></div>
+    <div class="heat-sum" id="cycle-sum"></div>
   </div>
 </section>
 
@@ -624,13 +637,13 @@ footer a{color:var(--accent);text-decoration:none;margin-right:10px}
       <span class="hint">超过上限时从最旧的曲线/事件文件开始清理，最近 7 天始终保留</span></label>
   </div></fieldset>
 
-  <fieldset><legend>放电周期</legend><div class="grid">
+  <fieldset><legend>周期记录</legend><div class="grid">
     <label>满电出发阈值（%）<input type="number" data-key="cycle_full_level" min="1" max="100">
-      <span class="hint">拔线时电量达到此值才记为「满电出发」，只影响标注，不决定周期是否成立</span></label>
+      <span class="hint">拔线时达到此值记「满电出发」，充电周期拔线时达到此值记「已充满」；只影响标注，不决定周期是否成立</span></label>
     <label>插拔防抖（分钟）<input type="number" data-key="cycle_debounce_min" min="0" max="120">
       <span class="hint">插线后短于此间隔又拔线视为手抖；整段周期短于此值直接丢弃，避免连续插拔污染记录</span></label>
     <label>周期超时（小时）<input type="number" data-key="cycle_dead_hours" min="1" max="720">
-      <span class="hint">放电周期内超过这么久没有数据就作废（记 unknown_end），避免把跨天的间隔算成一个周期</span></label>
+      <span class="hint">周期内超过这么久没有数据就作废（记 unknown_end），避免把跨天的间隔算成一个周期</span></label>
   </div></fieldset>
 
   <fieldset><legend>服务</legend><div class="grid">
@@ -663,7 +676,7 @@ footer a{color:var(--accent);text-decoration:none;margin-right:10px}
 <footer>
   <a href="/chart?hours=24">电量曲线</a>
   <a href="/daily?days=14">每日表</a>
-  <a href="/cycles">放电周期</a>
+  <a href="/cycles">周期记录</a>
   <a href="/daily.csv?days=14">导出每日 CSV</a>
   <a href="/history.csv?days=7">导出历史 CSV</a>
   <a href="/raw">原始帧</a>
@@ -737,25 +750,37 @@ async function loadStatus(){
     const badge=$('badge');
     if(b.link&&b.link.state==='online'){badge.className='badge on';badge.textContent='在线';}
     else{badge.className='badge off';badge.textContent='离线';}
-    const cy=b.cycle;
-    const q={charged:'满电出发',partial:'未充满',estimated:'起点未观测',unknown_end:'结束未知'};
-    if(cy){ $('cycle').innerHTML=cy.elapsed_text+' <small>总时长</small>'; }
-    else { $('cycle').textContent='--'; }
-    if(!cy){
-      $('cyc').textContent='当前无进行中周期';
-      $('cyc').title='';
-    }else{
+    const cy=b.cycle, ch=b.charge;
+    const q={charged:'满电出发',partial:'未充满',estimated:'起点未观测',unknown_end:'结束未知',full:'已充满',charging:'充电中'};
+    const cycTitle=(obj)=>{
+      const from=new Date(obj.start_at);
+      return '质量：'+(q[obj.quality]||obj.quality)
+        +'；起点 '+(isNaN(from)?obj.start_at:from.toLocaleString('zh-CN',{hour12:false}))
+        +'；失联累计 '+obj.offline_s+' 秒';
+    };
+    if(ch){
+      // 插着线：这张卡显示充电周期——充电时设备被线供着，在线时长应接近墙钟
+      $('cycle-k').textContent='充电周期';
+      $('cycle').innerHTML=ch.elapsed_text+' <small>已充</small>';
+      $('cyc').textContent='在线 '+ch.online_text+(ch.start_level==null?'':' · 起点 '+ch.start_level+'%');
+      $('cyc').title=cycTitle(ch);
+    }else if(cy){
+      $('cycle-k').textContent='放电周期';
       // 主数值是墙钟（含关机/休眠），副标题给"真正在线"的时长，两者差值一眼可见
+      $('cycle').innerHTML=cy.elapsed_text+' <small>总时长</small>';
       const live='在线 '+cy.online_text;
       if(cy.pending){
+        // 插线瞬间已经切到充电卡，这里只可能是采样还没跟上
         $('cyc').innerHTML='已插线待确认<br>'+live+' · '+cy.start_level+'%→'+(cy.end_level==null?'--':cy.end_level)+'%';
       }else{
-        $('cyc').textContent=live+' · 起点 '+cy.start_level+'%';
+        $('cyc').textContent=live+' · 起点 '+(cy.start_level==null?'--':cy.start_level+'%');
       }
-      const from=new Date(cy.start_at);
-      $('cyc').title='质量：'+(q[cy.quality]||cy.quality)
-        +'；起点 '+(isNaN(from)?cy.start_at:from.toLocaleString('zh-CN',{hour12:false}))
-        +'；失联累计 '+cy.offline_s+' 秒';
+      $('cyc').title=cycTitle(cy);
+    }else{
+      $('cycle-k').textContent='放电周期';
+      $('cycle').textContent='--';
+      $('cyc').textContent=(b.battery&&b.battery.wired)?'已插线，等采样确认':'当前无进行中周期';
+      $('cyc').title='';
     }
   }catch(e){ $('badge').className='badge off'; $('badge').textContent='服务不可达'; }
 }
@@ -821,6 +846,7 @@ $('f').addEventListener('submit',async e=>{
 });
 // ---------- 缩略图 / 放大 ----------
 let dailyCache=[];
+let cycleRows=[], cycleStats=null;
 let curveHours=7;
 let lastWeek=null, weekAbort=null;
 const CURVE_RANGES=[1,3,7,30];
@@ -1277,12 +1303,44 @@ function renderDaily(tbody,days,full){
   }).join('');
 }
 function fmtDur(s){s=Math.round(s);let h=Math.floor(s/3600),m=Math.round((s%3600)/60);if(m===60){h++;m=0;}return h?h+'h'+String(m).padStart(2,'0')+'m':m+'m';}
+// 周期记录：放电 / 充电混排，接口已按结束时间倒序
+const QL={charged:'满电出发',partial:'未充满',estimated:'起点估算',unknown_end:'结束未知',full:'已充满',charging:'充电中'};
+function fmtMDT(iso){
+  if(!iso)return '--';
+  const d=new Date(iso);
+  if(isNaN(d))return iso;
+  const p=n=>String(n).padStart(2,'0');
+  return p(d.getMonth()+1)+'-'+p(d.getDate())+' '+p(d.getHours())+':'+p(d.getMinutes());
+}
+function cycleRow(c,withId){
+  const lv=v=>v==null?'—':v+'%';
+  const kind=c.kind==='charge'?'<span class="tag c">充电</span>':'<span class="tag d">放电</span>';
+  const q=QL[c.quality]||c.quality||'';
+  const id=withId?'<td class="n">'+c.cycle_id+'</td>':'';
+  return '<tr title="周期 #'+c.cycle_id+' · '+q+'">'+id+'<td>'+kind+'</td>'
+    +'<td class="n">'+fmtMDT(c.start_at)+'</td>'
+    +'<td class="n">'+fmtMDT(c.end_at)+'</td>'
+    +'<td class="n">'+c.duration_text+'</td>'
+    +'<td class="n">'+c.online_text+'</td>'
+    +'<td class="n">'+lv(c.start_level)+'→'+lv(c.end_level)+'</td>'
+    +'<td>'+q+'</td></tr>';
+}
+function renderCycles(tbody,rows,withId){
+  const empty='<tr><td colspan="'+(withId?8:7)+'" style="color:#8b98a5">还没有周期记录（拔线 / 插线且超过防抖窗口后才会出现）</td></tr>';
+  tbody.innerHTML=rows.length?rows.map(r=>cycleRow(r,withId)).join(''):empty;
+}
+function cycleSummary(st){
+  if(!st)return '还没有满电出发的放电周期，平均续航暂不可算';
+  return '满电出发平均 '+st.avg_duration_text+' · 最佳 '+st.best+' · 最差 '+st.worst+'（最近 '+st.count+' 个）';
+}
 async function loadPanels(){
   try{
-    const [h,d,w]=await Promise.all([
+    const [h,d,w,cy]=await Promise.all([
       fetch('/history?hours=24',{cache:'no-store'}).then(r=>r.json()),
       fetch('/daily?days=7',{cache:'no-store'}).then(r=>r.json()),
-      fetch('/week',{cache:'no-store'}).then(r=>r.json())
+      fetch('/week',{cache:'no-store'}).then(r=>r.json()),
+      // 单独兜底：周期接口挂了不该让曲线和时段一起白屏
+      fetch('/cycles?limit=100',{cache:'no-store'}).then(r=>r.json()).catch(()=>null)
     ]);
     dailyCache=d.days.slice().reverse();
     drawCurve($('curve-thumb'),h.points,false);
@@ -1292,6 +1350,14 @@ async function loadPanels(){
     fitOn($('week-thumb'),()=>{if(lastWeek)drawWeek($('week-thumb'),lastWeek,280,{});});
     $('week-sum').textContent='本周合计 '+fmtDur(w.total_s)+' · 每天平均 '+fmtDur(Math.round(w.total_s/7))
       +' · 时间轴 '+hourLabel(w.range.from)+'–'+hourLabel(w.range.to)+'（近 30 天学习）';
+    if(cy){
+      cycleRows=cy.history||[];
+      cycleStats=cy.stats;
+      renderCycles($('cycle-body'),cycleRows.slice(0,10),false);
+      $('cycle-sum').textContent=cycleSummary(cycleStats);
+    }else{
+      $('cycle-sum').textContent='周期记录读取失败';
+    }
   }catch(e){}
 }
 function openModal(title,build){
@@ -1369,6 +1435,31 @@ async function zoom(kind,range){
         });
         host._ro.observe(host);
       });
+    });
+  }else if(kind==='cycles'){
+    const data=await fetch('/cycles?limit=100',{cache:'no-store'}).then(r=>r.json());
+    const all=data.history||[];
+    openModal('周期记录 · 最近 100 个',body=>{
+      body.innerHTML='<div class="range-tabs" id="cyc-tabs"></div>'
+        +'<div class="stats-line" id="cyc-count"></div>'
+        +'<table><thead><tr><th>#</th><th>类型</th><th>开始</th><th>结束</th><th>时长</th><th>在线</th><th>电量</th><th>质量</th></tr></thead>'
+        +'<tbody id="m-cyc"></tbody></table>';
+      const tabs=body.querySelector('#cyc-tabs');
+      const kinds=[['all','全部'],['discharge','放电'],['charge','充电']];
+      let sel='all';
+      const paint=()=>{
+        const rows=sel==='all'?all:all.filter(r=>r.kind===sel);
+        renderCycles(body.querySelector('#m-cyc'),rows,true);
+        body.querySelector('#cyc-count').textContent=
+          (sel==='all'?'全部':(sel==='charge'?'充电':'放电'))+' '+rows.length+' 条 · '+cycleSummary(data.stats);
+      };
+      tabs.innerHTML=kinds.map(([k,t])=>'<button data-k="'+k+'"'+(k===sel?' class="on"':'')+'>'+t+'</button>').join('');
+      tabs.querySelectorAll('button').forEach(b=>b.onclick=()=>{
+        sel=b.dataset.k;
+        tabs.querySelectorAll('button').forEach(x=>x.classList.toggle('on',x===b));
+        paint();
+      });
+      paint();
     });
   }
 }

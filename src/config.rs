@@ -571,7 +571,7 @@ hidread —— ATK 2.4G 鼠标电量桥接服务
   hidread list                列出 HID 接口
   hidread probe               探测目标设备的原始帧
   hidread sessions [--day D]  打印当日会话
-  hidread cycles [--limit N]  打印放电周期
+  hidread cycles [--limit N]  打印周期记录（放电 / 充电）
   hidread daily [--days N]    打印每日使用表
   hidread autostart [install|uninstall|status]
                               开机自启（写 HKCU Run，无需管理员）

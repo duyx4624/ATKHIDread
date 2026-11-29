@@ -279,11 +279,21 @@ fn cmd_cycles(args: &[String]) -> Result<()> {
             short_dt(&cur["start_at"]),
             cur["elapsed_text"].as_str().unwrap_or("-"),
             cur["online_text"].as_str().unwrap_or("-"),
-            cur["start_level"],
+            num(&cur["start_level"]),
             cur["quality"].as_str().unwrap_or("-")
         );
-    } else {
-        println!("当前没有进行中的放电周期（等下一次拔线开始）");
+    }
+    if let Some(ch) = v.get("charge").filter(|c| !c.is_null()) {
+        println!(
+            "充电中：{} 起，已充 {}（在线 {}，起点 {}%）",
+            short_dt(&ch["start_at"]),
+            ch["elapsed_text"].as_str().unwrap_or("-"),
+            ch["online_text"].as_str().unwrap_or("-"),
+            num(&ch["start_level"]),
+        );
+    }
+    if v["current"].is_null() && v["charge"].is_null() {
+        println!("当前没有进行中的周期（等下一次拔线或插线开始）");
     }
 
     for c in v["history"].as_array().cloned().unwrap_or_default() {
@@ -292,14 +302,15 @@ fn cmd_cycles(args: &[String]) -> Result<()> {
             .as_u64()
             .map(|x| format!("{x}%"))
             .unwrap_or_else(|| "—".into());
+        let kind = if c["kind"] == "charge" { "充" } else { "放" };
         println!(
-            "  #{} {} → {}  {:>7}（在线 {}）  {}%→{}  {}",
+            "  [{kind}]#{} {} → {}  {:>7}（在线 {}）  {}%→{}  {}",
             c["cycle_id"],
             short_dt(&c["start_at"]),
             short_dt(&c["end_at"]),
             c["duration_text"].as_str().unwrap_or("-"),
             c["online_text"].as_str().unwrap_or("-"),
-            c["start_level"],
+            num(&c["start_level"]),
             end,
             c["quality"].as_str().unwrap_or("-")
         );

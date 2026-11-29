@@ -22,6 +22,7 @@ pub struct History {
     ring: VecDeque<Point>,
     last_level: Option<u8>,
     last_online: Option<bool>,
+    last_wired: Option<bool>,
     last_write: Option<DateTime<Local>>,
 }
 
@@ -31,25 +32,32 @@ impl History {
             ring: VecDeque::with_capacity(1500),
             last_level: None,
             last_online: None,
+            last_wired: None,
             last_write: None,
         }
     }
 
-    /// 决定是否落盘：值变化、连接状态变化、或距上次基线超过 `history_interval_s`。
+    /// 决定是否落盘：值变化、连接状态变化、**插拔状态变化**、或距上次基线超过 `history_interval_s`。
+    ///
+    /// 插拔状态必须单独判：拔线那一刻电量通常没变、链路也仍算 online，
+    /// 只靠另外两个条件会被判成"没有新信息"，于是周期起点（12:21:02）
+    /// 和曲线上的插拔标记（12:22:06）差出一整拍。
     pub fn record(&mut self, cfg: &Config, p: Point, force: bool) -> Result<bool> {
         let changed = self.last_level != p.level;
         let link_changed = self.last_online != Some(p.online);
+        let wired_changed = self.last_wired != Some(p.wired);
         let baseline_due = self
             .last_write
             .map(|t| (p.at - t).num_seconds() >= cfg.history_interval_s as i64)
             .unwrap_or(true);
 
-        let should_write = force || changed || link_changed || (baseline_due && p.online);
+        let should_write =
+            force || changed || link_changed || wired_changed || (baseline_due && p.online);
         if !should_write {
             return Ok(false);
         }
 
-        if !p.online && !link_changed && !force {
+        if !p.online && !link_changed && !force && !wired_changed {
             return Ok(false);
         }
 
@@ -67,6 +75,7 @@ impl History {
 
         self.last_level = p.level;
         self.last_online = Some(p.online);
+        self.last_wired = Some(p.wired);
         self.last_write = Some(p.at);
 
         self.ring.push_back(p);
@@ -88,6 +97,7 @@ impl History {
         if let Some(last) = points.last() {
             self.last_level = last.level;
             self.last_online = Some(last.online);
+            self.last_wired = Some(last.wired);
             self.last_write = Some(last.at);
         }
         for p in points {
@@ -246,5 +256,67 @@ impl History {
             }
         }
         let _ = others;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{Duration as ChronoDuration, TimeZone};
+
+    fn cfg(name: &str) -> Config {
+        let mut c = Config::default();
+        c.data_dir =
+            std::env::temp_dir().join(format!("hidread-history-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&c.data_dir);
+        std::fs::create_dir_all(&c.data_dir).unwrap();
+        c
+    }
+
+    fn t(h: u32, m: u32) -> DateTime<Local> {
+        Local.with_ymd_and_hms(2026, 11, 29, h, m, 0).unwrap()
+    }
+
+    fn point(at: DateTime<Local>, level: u8, wired: bool) -> Point {
+        Point {
+            at,
+            level: Some(level),
+            wired,
+            online: true,
+            read_ms: 2,
+        }
+    }
+
+    #[test]
+    fn wired_toggle_is_persisted_even_if_level_steady() {
+        let c = cfg("wired-toggle");
+        let mut h = History::new();
+
+        assert!(h.record(&c, point(t(12, 16), 100, true), false).unwrap());
+        // 拔线瞬间：电量和链路都没变，只有 wired 翻转，也必须落盘
+        assert!(
+            h.record(&c, point(t(12, 21), 100, false), false).unwrap(),
+            "插拔状态变化不能因为电量和链路没变就被丢掉"
+        );
+
+        let rows = util::read_rows(&c.history_path("2026-11-29"));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1][3], "0", "最后一行应已翻成无线");
+    }
+
+    #[test]
+    fn steady_state_still_skips() {
+        let c = cfg("steady");
+        let mut h = History::new();
+
+        assert!(h.record(&c, point(t(12, 0), 80, false), false).unwrap());
+        // 10 秒后同值同态，基线也没到：不该写
+        assert!(!h
+            .record(
+                &c,
+                point(t(12, 0) + ChronoDuration::seconds(10), 80, false),
+                false
+            )
+            .unwrap());
     }
 }

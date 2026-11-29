@@ -459,6 +459,9 @@ impl App {
                 "wired": s.wired,
             },
             "cycle": g.cycles.current_json(now, s.level),
+            // 充电周期的摘要与 cycle 并列：cycle 的语义保持"放电周期"不变，
+            // 老插件继续读它不会因为插着线而拿到另一种周期的数字
+            "charge": g.cycles.charge_json(now),
             "source": "atk1",
             "raw": s.raw.as_ref().map(|r| atk::hex(r)),
             "read_ms": s.read_ms,
@@ -693,6 +696,7 @@ impl App {
         };
         json!({
             "current": cycles.current_json(now, level),
+            "charge": cycles.charge_json(now),
             "history": CycleStore::history(&self.cfg, limit),
             "stats": CycleStore::stats(&self.cfg),
         })

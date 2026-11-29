@@ -2,7 +2,7 @@
 
 **English summary**
 
-`hidread` is a small Windows tray utility that reads the battery level of ATK-solution 2.4G mice and exposes it through a local HTTP dashboard. It polls the device on a configurable tick, records battery samples and online sessions as CSV files, and derives discharge cycles (unplug → replug) for battery-life comparison.
+`hidread` is a small Windows tray utility that reads the battery level of ATK-solution 2.4G mice and exposes it through a local HTTP dashboard. It polls the device on a configurable tick, records battery samples and online sessions as CSV files, and records both discharge cycles (unplug → replug) and charging cycles (plug → unplug).
 
 - Single-file Windows executable (~800 KB), no runtime dependencies.
 - Battery curve, daily online time, weekly heatmap, and charge/discharge cycles.
@@ -26,7 +26,8 @@ hidread 读取 ATK 方案 2.4G 鼠标（VID `373B`，PID `11D9` / `11E7`，HID u
 
 - 按节拍采样电量与有线状态，形成可回看的曲线。
 - 识别使用时段：每日时长、日历周视图、使用时段热力图。
-- 推导放电周期：拔线到下次插线算一次续航，连续插拔由防抖窗口挡掉。
+- 记录放电与充电周期：拔线到下次插线算一次续航，插线到下次拔线算一次充电，连续插拔由防抖窗口挡掉。
+- 周期记录列表：放电与充电混排，可查看最近 100 个并按类型筛选。
 - 曲线弹窗支持 1 / 3 / 7 / 30 天切换，时间轴按活跃区间自学习。
 - 业务日口径为 04:00–次日 03:59，凌晨使用归入前一天。
 - 设置页可在线改配置并重启服务，支持 HKCU 开机自启。
@@ -93,7 +94,7 @@ cargo build --release
 |---|---|
 | `history-YYYY-MM-DD.csv` | 电量采样曲线：电量、有线状态、链路、读取耗时 |
 | `sessions.csv` | 每次会话一行：起止时间、时长、结束原因 |
-| `cycles.csv` | 放电周期：拔线 → 再插线 |
+| `cycles.csv` | 周期记录：放电（拔线 → 再插线）与充电（插线 → 再拔线），`kind` 列区分 |
 | `events-YYYY-MM-DD.csv` | 状态跳变：上线、离线、重启 |
 | `hidread.log` | 无窗口运行时的日志，超过 2 MB 自动重开 |
 

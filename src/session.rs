@@ -488,11 +488,15 @@ impl SessionStore {
 
             // 有线时长按"相邻采样点的时间差"累计，而不是"行数 × tick"：
             // 历史行只在值变化或基线间隔才写，稳定插线时行数远少于 tick 数。
+            //
+            // 上限给「基线 + 一拍」而不是硬 clamp 到基线：采样间隔本身带 ±10% 抖动，
+            // 300 s 的基线常被拉到 327 s，截平后每段少算几十秒，两小时充电就少 2 分钟。
+            let cap = cfg.history_interval_s as i64 + cfg.tick_s.max(5) as i64;
             let mut wired_s = 0i64;
             for w in points.windows(2) {
                 if w[0].wired && w[0].online {
                     let step = (w[1].at - w[0].at).num_seconds();
-                    wired_s += step.clamp(0, cfg.history_interval_s as i64);
+                    wired_s += step.clamp(0, cap);
                 }
             }
             if let Some(last) = points.last() {
@@ -588,5 +592,23 @@ mod tests {
         let store = SessionStore::load(&c);
         let days = store.daily_until(&c, 1, at(day, 23, 0));
         assert_eq!(days[0]["wired_s"], 660, "2×300s + 末点 60s");
+    }
+
+    #[test]
+    fn wired_seconds_tolerate_jitter() {
+        let c = cfg("wired-jitter");
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
+        // 抖动把基线拉到 320s：不能被截平到 300s，否则每段白丢 20s
+        for i in 0..3 {
+            let t = at(day, 10, 0) + ChronoDuration::seconds(i * 320);
+            util::append_line(
+                &c.history_path("2026-11-20"),
+                &format!("{},{},80,1,online,10", util::rfc3339(t), util::unix(t)),
+            )
+            .unwrap();
+        }
+        let store = SessionStore::load(&c);
+        let days = store.daily_until(&c, 1, at(day, 23, 0));
+        assert_eq!(days[0]["wired_s"], 700, "2×320s + 末点 60s，不按 300 截断");
     }
 }
