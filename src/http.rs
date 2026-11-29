@@ -1304,7 +1304,7 @@ function renderDaily(tbody,days,full){
 }
 function fmtDur(s){s=Math.round(s);let h=Math.floor(s/3600),m=Math.round((s%3600)/60);if(m===60){h++;m=0;}return h?h+'h'+String(m).padStart(2,'0')+'m':m+'m';}
 // 周期记录：放电 / 充电混排，接口已按结束时间倒序
-const QL={charged:'满电出发',partial:'未充满',estimated:'起点估算',unknown_end:'结束未知',full:'已充满',charging:'充电中'};
+const QL={charged:'满电出发',partial:'未充满',estimated:'起点估算',unknown_end:'结束未知',full:'已充满',charging:'充电中',backfill:'历史回填'};
 function fmtMDT(iso){
   if(!iso)return '--';
   const d=new Date(iso);
@@ -1316,13 +1316,19 @@ function cycleRow(c,withId){
   const lv=v=>v==null?'—':v+'%';
   const kind=c.kind==='charge'?'<span class="tag c">充电</span>':'<span class="tag d">放电</span>';
   const q=QL[c.quality]||c.quality||'';
-  const id=withId?'<td class="n">'+c.cycle_id+'</td>':'';
-  return '<tr title="周期 #'+c.cycle_id+' · '+q+'">'+id+'<td>'+kind+'</td>'
+  // 编号是 cycles.csv 的 cycle_id，不是行号：筛选时也不会重排
+  const idx=withId?'<td class="n">'+c.cycle_id+'</td>':'';
+  // 电量列的空值不是漏数据：起点空=插线前没有无线读数，终点空=失联收尾
+  let tip='';
+  if(c.start_level==null)tip+='起点电量未观测（插线前没有无线读数）；';
+  if(c.end_level==null)tip+='结束电量未知（失联收尾）；';
+  const lvCell='<td class="n"'+(tip?' title="'+tip+'"':'')+'>'+lv(c.start_level)+'→'+lv(c.end_level)+'</td>';
+  return '<tr title="周期 #'+c.cycle_id+' · '+q+'">'+idx+'<td>'+kind+'</td>'
     +'<td class="n">'+fmtMDT(c.start_at)+'</td>'
     +'<td class="n">'+fmtMDT(c.end_at)+'</td>'
     +'<td class="n">'+c.duration_text+'</td>'
     +'<td class="n">'+c.online_text+'</td>'
-    +'<td class="n">'+lv(c.start_level)+'→'+lv(c.end_level)+'</td>'
+    +lvCell
     +'<td>'+q+'</td></tr>';
 }
 function renderCycles(tbody,rows,withId){
@@ -1439,17 +1445,18 @@ async function zoom(kind,range){
   }else if(kind==='cycles'){
     const data=await fetch('/cycles?limit=100',{cache:'no-store'}).then(r=>r.json());
     const all=data.history||[];
-    openModal('周期记录 · 最近 100 个',body=>{
+    openModal('周期记录 · 最近 100 个（旧 → 新）',body=>{
       body.innerHTML='<div class="range-tabs" id="cyc-tabs"></div>'
         +'<div class="stats-line" id="cyc-count"></div>'
-        +'<table><thead><tr><th>#</th><th>类型</th><th>开始</th><th>结束</th><th>时长</th><th>在线</th><th>电量</th><th>质量</th></tr></thead>'
+        +'<table><thead><tr><th>编号</th><th>类型</th><th>开始</th><th>结束</th><th>时长</th><th>在线</th><th>电量</th><th>质量</th></tr></thead>'
         +'<tbody id="m-cyc"></tbody></table>';
       const tabs=body.querySelector('#cyc-tabs');
       const kinds=[['all','全部'],['discharge','放电'],['charge','充电']];
       let sel='all';
       const paint=()=>{
         const rows=sel==='all'?all:all.filter(r=>r.kind===sel);
-        renderCycles(body.querySelector('#m-cyc'),rows,true);
+        // 弹窗按时间正序展示：编号（cycle_id）从 1 递增，和 cycles.csv 对齐
+        renderCycles(body.querySelector('#m-cyc'),rows.slice().reverse(),true);
         body.querySelector('#cyc-count').textContent=
           (sel==='all'?'全部':(sel==='charge'?'充电':'放电'))+' '+rows.length+' 条 · '+cycleSummary(data.stats);
       };

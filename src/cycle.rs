@@ -560,37 +560,45 @@ impl CycleStore {
     }
 
     /// 历史周期（按结束时间倒序）。
+    ///
+    /// 不能依赖"文件里的行是按时间追加的"：回填脚本会按历史顺序把旧周期补到
+    /// 文件末尾，行序不再等于时间序。这里显式排序，接口契约才对得上。
     pub fn history(cfg: &Config, limit: usize) -> Vec<Value> {
-        let mut rows: Vec<Value> = util::read_rows(&cfg.cycles_path())
+        let mut rows: Vec<(i64, Value)> = util::read_rows(&cfg.cycles_path())
             .into_iter()
             .filter(|r| r.len() >= 12 && r[0] != "cycle_id")
             .filter_map(|r| {
                 let duration = r[7].parse::<i64>().ok()?;
+                // 排序键：结束时刻。旧数据缺失时退回 0，不丢行
+                let end_unix = r[5].parse::<i64>().unwrap_or(0);
                 // 旧数据没有第 13 列，按 0 处理；没有第 14 列，按放电处理
                 let online = r.get(12).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
                 let kind = r.get(13).map(|s| s.as_str()).unwrap_or("discharge");
-                Some(json!({
-                    "cycle_id": r[0].parse::<u64>().ok()?,
-                    "kind": kind,
-                    "start_at": r[1],
-                    "end_at": r[4],
-                    "start_level": r[3].parse::<u8>().ok(),
-                    "end_level": r[6].parse::<u8>().ok(),
-                    "duration_s": duration,
-                    "duration_text": util::dur_text(duration),
-                    "offline_s": r[8].parse::<i64>().unwrap_or(0),
-                    "online_s": online,
-                    "online_text": util::hours_text(online),
-                    "charge_min": r[9].parse::<i64>().unwrap_or(0),
-                    "quality": r[10],
-                    "note": r[11],
-                }))
+                Some((
+                    end_unix,
+                    json!({
+                        "cycle_id": r[0].parse::<u64>().ok()?,
+                        "kind": kind,
+                        "start_at": r[1],
+                        "end_at": r[4],
+                        "start_level": r[3].parse::<u8>().ok(),
+                        "end_level": r[6].parse::<u8>().ok(),
+                        "duration_s": duration,
+                        "duration_text": util::dur_text(duration),
+                        "offline_s": r[8].parse::<i64>().unwrap_or(0),
+                        "online_s": online,
+                        "online_text": util::hours_text(online),
+                        "charge_min": r[9].parse::<i64>().unwrap_or(0),
+                        "quality": r[10],
+                        "note": r[11],
+                    }),
+                ))
             })
             .collect();
 
-        rows.reverse();
+        rows.sort_by(|a, b| b.0.cmp(&a.0));
         rows.truncate(limit.max(1));
-        rows
+        rows.into_iter().map(|(_, v)| v).collect()
     }
 
     /// 只统计「满电出发」的放电周期，且只看最近 20 个。
@@ -599,17 +607,23 @@ impl CycleStore {
     /// 都不进平均——它们的时长天然偏短或偏长，混进来只会让续航数字失真。
     /// 充电周期同样不进：它的时长取决于你什么时候拔线，与电池续航无关。
     pub fn stats(cfg: &Config) -> Value {
-        let durations: Vec<i64> = util::read_rows(&cfg.cycles_path())
+        // 按结束时刻排序后再取"最近 20 个"：回填会打乱文件行序，
+        // 不能拿文件末尾当时间末尾
+        let mut items: Vec<(i64, i64)> = util::read_rows(&cfg.cycles_path())
             .into_iter()
             .filter(|r| r.len() >= 12 && r[0] != "cycle_id")
             .filter(|r| r.get(13).map(|k| k != "charge").unwrap_or(true))
             // charged_estimated 是旧版本留下的满电估计起点，仍然按满电看待
             .filter(|r| r[10] == "charged" || r[10] == "charged_estimated")
-            .filter_map(|r| r[7].parse::<i64>().ok())
+            .filter_map(|r| {
+                let end_unix = r[5].parse::<i64>().unwrap_or(0);
+                Some((end_unix, r[7].parse::<i64>().ok()?))
+            })
             .collect();
+        items.sort_by_key(|x| x.0);
 
-        let start = durations.len().saturating_sub(20);
-        let window = &durations[start..];
+        let start = items.len().saturating_sub(20);
+        let window: Vec<i64> = items[start..].iter().map(|x| x.1).collect();
 
         if window.is_empty() {
             return Value::Null;
@@ -1099,12 +1113,12 @@ mod tests {
         .unwrap();
         util::append_line(
             &c.cycles_path(),
-            "1,x,0,100,y,0,20,36000,0,30,charged,plugged_in,12345,discharge",
+            "1,x,0,100,y,36000,20,36000,0,30,charged,plugged_in,12345,discharge",
         )
         .unwrap();
         util::append_line(
             &c.cycles_path(),
-            "2,x,0,5,y,0,100,3600,0,0,full,unplugged,3600,charge",
+            "2,x,0,5,y,72000,100,3600,0,0,full,unplugged,3600,charge",
         )
         .unwrap();
 
@@ -1114,6 +1128,30 @@ mod tests {
         assert_eq!(h[1]["online_s"], 12345);
         assert_eq!(h[1]["end_level"], 20);
         assert_eq!(h[1]["kind"], "discharge");
+    }
+
+    #[test]
+    fn history_sorts_by_end_time_not_file_order() {
+        let c = cfg("history-sort");
+        // 回填脚本会把旧周期追加到文件末尾：行序 ≠ 时间序
+        for (id, end_unix, kind) in [
+            (1, 100, "discharge"),
+            (2, 300, "charge"),
+            (3, 200, "discharge"),
+        ] {
+            util::append_line(
+                &c.cycles_path(),
+                &format!("{id},x,0,100,y,{end_unix},50,60,0,0,charged,plugged_in,30,{kind}"),
+            )
+            .unwrap();
+        }
+
+        let h = CycleStore::history(&c, 10);
+        let ids: Vec<u64> = h
+            .iter()
+            .map(|r| r["cycle_id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(ids, vec![2, 3, 1], "应按结束时间倒序，而不是文件顺序");
     }
 
     #[test]

@@ -73,6 +73,8 @@ cargo build --release           # 约 11 秒，链接阶段可能再等 1 分钟
 
 `history_interval_s` 决定稳态写盘密度，`data_max_mb` 控制目录总量（超限从最旧按天文件删，最近 7 天硬保留）。
 
+旧数据补充电周期 / 重排 id：`pwsh tools/backfill-charges.ps1 -DryRun`（读 `history-*.csv` 的 wired 段补 `quality=backfill`、`note=history`；写入时按开始时间重排并连续编号，**需先退出 hidread**——它会同步改 `cycle-state.json` 里进行中周期的 id）。
+
 ## 代码规范
 
 - 模块边界：`hid`（设备）→ `app`（节拍与状态机）→ `http`（只读快照）。HTTP 线程**永远不碰设备**。
