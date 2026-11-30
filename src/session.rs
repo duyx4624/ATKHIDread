@@ -672,7 +672,7 @@ impl SessionStore {
             let win_to = DateTime::from_timestamp(win_end, 0)
                 .map(|t| t.with_timezone(&Local))
                 .unwrap_or(now);
-            let mut points = crate::history::History::load_range(
+            let points = crate::history::History::load_range(
                 cfg,
                 DateTime::from_timestamp(d0, 0)
                     .map(|t| t.with_timezone(&Local))

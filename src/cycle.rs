@@ -98,6 +98,14 @@ pub struct CycleStore {
     next_id: u64,
     /// 上次把进行中周期落盘的时刻；None 表示本进程还没落过
     last_persist: Option<DateTime<Local>>,
+    /// 内存状态已经推进、但还没成功写进快照。写失败时下一拍重试，
+    /// 避免状态文件停在旧值上（重启后会把已处理的跳变再处理一遍）。
+    dirty: bool,
+    /// 已写入 CSV、但还没被放电周期引用的充电分钟数。
+    ///
+    /// `close_charge` 写完行、`persist` 失败时，`charge` 已经被取走；重试会走
+    /// "没有充电周期"的分支，若只返回 0，紧随其后的放电周期就丢掉了这段时长。
+    pending_charge_min: Option<i64>,
     /// 已经决定、但还没写进账本的拔线边沿：记完整的时间与电量。
     ///
     /// 只记时间是不够的——重试时若拿新样本的电量配旧时间，同一条记录就被
@@ -121,6 +129,8 @@ impl CycleStore {
             offline_since: None,
             next_id,
             last_persist: None,
+            dirty: false,
+            pending_charge_min: None,
             pending_edge: None,
         };
 
@@ -337,7 +347,8 @@ impl CycleStore {
         wired: bool,
     ) -> Result<()> {
         let prev_seen = self.last_online;
-        self.last_online = Some(at);
+        // last_online 先不推进：它表示"时长已经计到哪一刻"。归档失败时不推进，
+        // 下一拍从这里接着算，既不重复累计，也不会漏掉中间那段。
 
         // 只认无线模式下的读数：插线瞬间设备切到有线，端电压把读数抬高
         // （实测 10% → 40%），拿它当放电终点或充电起点会多出一截假电量
@@ -345,20 +356,61 @@ impl CycleStore {
             self.last_unwired_level = Some(level);
         }
 
-        // 在线时长只累计「上次应答 → 这次应答」的短间隔。
-        // 超过两拍说明中间休眠/断连过，那段不算使用；宁少不多。
-        //
-        // 只记到当前活跃的那个周期上：插线后防抖窗口内放电与充电两个周期同时
-        // 存在，记两遍会把同一段秒数算成两倍。
         let cap = (cfg.tick_s as i64 * 2).max(120);
-        if let Some(c) = self.active_mut() {
-            if let Some(prev) = prev_seen {
-                let step = (at - prev).num_seconds();
-                if step > 0 && step <= cap {
-                    c.online_s += step;
+        let grace_s = cfg.cycle_debounce_min as i64 * 60;
+        let was_wired = self.last_wired;
+
+        // ① 先做纯判断，不碰磁盘：这一拍算不算"手抖"、算不算一次真实拔线。
+        //    判断完才能决定要不要立刻把拔线边沿记下来——顺序反了，一旦后续
+        //    归档失败，首次拔线的时间和电量就没地方存了。
+        let pending_expired = self
+            .pending_end
+            .as_ref()
+            .map(|p| (at - p.at).num_seconds() >= grace_s)
+            .unwrap_or(true);
+        let mut jitter = false;
+        if !pending_expired && !wired {
+            // 窗口内又拔了：撤销收尾，放电周期继续；没撑过窗口的充电一并丢弃
+            self.pending_end = None;
+            jitter = true;
+            if let Some(ch) = &self.charge {
+                if (at - ch.start_at).num_seconds() < grace_s {
+                    self.charge = None;
                 }
             }
         }
+
+        // ② 真实拔线：**先记账**（时间 + 电量），再做 I/O。归档失败时这一条
+        //    原样留着，下一拍用它自己的数据重试，不会被后来的样本顶掉。
+        if was_wired == Some(true) && !wired && !jitter && self.pending_edge.is_none() {
+            self.pending_edge = Some(PendingEdge { at, level });
+        }
+
+        // ③ 在线时长按边沿切开：边沿之前算旧周期，之后算新周期。不切的话，
+        //    补写那几拍会把拔线之后的时间也记到充电周期上。
+        // 边沿时间夹在 [上一拍, 本拍] 之间：连续几拍补写失败时，边沿会落到
+        // 上一拍之前，此时整段间隔都属于新周期，边沿之前的部分归零。
+        let split = match (self.pending_edge, prev_seen) {
+            (Some(e), Some(p)) => Some(e.at.max(p).min(at)),
+            (Some(e), None) => Some(e.at.min(at)),
+            (None, _) => None,
+        };
+        if let Some(p) = prev_seen {
+            let upto = split.unwrap_or(at);
+            self.credit_online(p, upto, cap);
+            // 这段已经落到旧周期上，失败重试也从这里继续
+            self.last_online = Some(upto);
+        }
+
+        // ④ 按发生顺序补完遗留边沿：先收尾那段放电，再收尾充电、开出新放电。
+        //    任何一步失败都原样留着，本拍不再推进状态。
+        self.settle_pending(cfg, at, grace_s)?;
+
+        if let Some(t) = split {
+            self.credit_online(t, at, cap);
+        }
+        // 到这里本拍的时长已经全部计入（或本拍不需要计）
+        self.last_online = Some(at);
 
         if let Some(t) = self.offline_since.take() {
             if let Some(c) = self.active_mut() {
@@ -366,93 +418,50 @@ impl CycleStore {
             }
         }
 
-        // ⓪ 上一拍决定要执行的拔线边沿如果没写进账本，先用**它自己的**时间和电量
-        //    补完，再处理本拍。否则重试会拿这次的电量配上次的时间，中间的重新
-        //    插线也记不下来（审查 P1-03 第三轮）。
-        if let Some(e) = self.pending_edge.take() {
-            if let Err(err) = self.finish_unplug(cfg, e.at, e.level) {
-                self.pending_edge = Some(e);
-                return Err(err);
-            }
-        }
-
-        // 只是"看一眼"上一拍的有线状态，**先不推进**：跳变处理完、写盘成功之后
-        // 才更新 last_wired。否则拔线这一拍归档失败时，下一拍变成 (false, false)
-        // 走空分支，充电周期再也收不了尾
+        // 结算之后再读一次：补写可能已经把状态推进到"已拔线"
         let prev = self.last_wired;
-        let grace_s = cfg.cycle_debounce_min as i64 * 60;
 
-        // ① 挂起的插线收尾：先看防抖窗口过没过，**再**按有线状态决定确认还是撤销。
-        //
-        // 旧实现只按"有线/无线"分支：窗口已过、这一拍恰好已经拔线时会被当成手抖，
-        // 结果放电周期没确认、充电周期没收尾，两张卡片都卡在那儿（审查 P1-03）。
-        let mut jitter = false;
-        if let Some(p) = self.pending_end.clone() {
-            let expired = (at - p.at).num_seconds() >= grace_s;
-            if expired {
-                // 插线是真的：按插线时刻收尾上一段放电。若这一拍已经拔线，
-                // 下面的 true→false 分支会继续收尾充电周期并开出新的放电周期。
-                // 先写成功再清挂起点：写失败时留着，下一拍还能重试
-                self.close(cfg, p.at, Some(p.level), "", "plugged_in")?;
-                self.pending_end = None;
-            } else if !wired {
-                // ② 窗口内又拔了：手抖，撤销收尾，放电周期继续；
-                // 这次充电没撑过防抖窗口，充电周期一并丢弃，不计入记录
-                self.pending_end = None;
-                jitter = true;
-                if let Some(ch) = &self.charge {
-                    if (at - ch.start_at).num_seconds() < grace_s {
-                        self.charge = None;
-                    }
+        // ⑤ 插线：挂起放电收尾，同时开始充电周期。
+        // 两个边界都取插线前最后一次无线读数，保证放电终点与充电起点一致
+        if matches!(prev, None | Some(false)) && wired {
+            let edge_level = self.last_unwired_level.unwrap_or(level);
+            if self.current.is_some() && self.pending_end.is_none() {
+                self.pending_end = Some(PendingEnd {
+                    at,
+                    level: edge_level,
+                });
+            }
+            if self.charge.is_none() {
+                self.start_charge(at, edge_level);
+            }
+            // 新挂的收尾与新开的充电要立刻落盘。走正常插线路径时 ⑦ 会因为
+            // last_wired 变化而落盘；但"补写完旧边沿后紧接一次插线"时
+            // last_wired 已经是 false，⑦ 判不出变化，这里显式标一下
+            self.dirty = true;
+        }
+
+        // ⑥ 服务晚于拔线启动：没有进行中的周期只能记一个估计起点。
+        // 若状态里还留着充电周期（旧版状态没有 last_wired），先按拔线收尾
+        if prev.is_none() && !wired {
+            if self.charge.is_some() {
+                let charge_min = self.close_charge(cfg, at, Some(level), "", "unplugged")?;
+                if self.current.is_none() {
+                    self.open(cfg, at, level, quality_for(cfg, level), charge_min)?;
                 }
+            } else if self.current.is_none() {
+                self.open(cfg, at, level, "estimated", 0)?;
             }
         }
 
-        // ③ 处理跳变
-        match (prev, wired) {
-            // 插线：挂起放电收尾，同时开始充电周期。
-            // 两个边界都取插线前最后一次无线读数，保证放电终点与充电起点一致
-            (Some(false), true) | (None, true) => {
-                let edge_level = self.last_unwired_level.unwrap_or(level);
-                if self.current.is_some() && self.pending_end.is_none() {
-                    self.pending_end = Some(PendingEnd {
-                        at,
-                        level: edge_level,
-                    });
-                }
-                if self.charge.is_none() {
-                    self.start_charge(at, edge_level);
-                }
-            }
-            // 拔线：先给充电周期收尾（`charge_min` 供放电周期引用），再开放电周期。
-            // 失败就把完整边沿（时间 + 电量）留成待办，下一拍原样重试
-            (Some(true), false) if !jitter => {
-                if let Err(err) = self.finish_unplug(cfg, at, level) {
-                    self.pending_edge = Some(PendingEdge { at, level });
-                    return Err(err);
-                }
-            }
-            // 服务晚于拔线启动：没有进行中的周期只能记一个估计起点。
-            // 若状态里还留着充电周期（旧版状态没有 last_wired），先按拔线收尾
-            (None, false) => {
-                if self.charge.is_some() {
-                    let charge_min = self.close_charge(cfg, at, Some(level), "", "unplugged")?;
-                    if self.current.is_none() {
-                        self.open(cfg, at, level, quality_for(cfg, level), charge_min)?;
-                    }
-                } else if self.current.is_none() {
-                    self.open(cfg, at, level, "estimated", 0)?;
-                }
-            }
-            _ => {}
-        }
-
-        // 跳变真正处理完（归档写成功）才推进 last_wired 并落盘。
-        // finish_unplug 自己已经推进过，这里靠"内存状态和本拍是否一致"判断，
-        // 不会重复写；中途失败会在上面返回，last_wired 保持旧值，下一拍重走
+        // ⑦ 跳变推进 + 落盘。`dirty` 记住"内存已经变了但还没写出去"：
+        // 写失败时下一拍补写，状态文件不会一直落后于内存。
         if self.last_wired != Some(wired) {
             self.last_wired = Some(wired);
+            self.dirty = true;
+        }
+        if self.dirty {
             self.persist(cfg)?;
+            self.dirty = false;
             self.last_persist = Some(at);
         }
 
@@ -503,6 +512,8 @@ impl CycleStore {
     }
 
     fn start_charge(&mut self, at: DateTime<Local>, level: u8) {
+        // 新的一段充电开始，上一段遗留的分钟数不再适用
+        self.pending_charge_min = None;
         self.charge = Some(Current {
             id: self.next_id,
             kind: Kind::Charge,
@@ -515,6 +526,41 @@ impl CycleStore {
             charge_min: 0,
         });
         self.next_id += 1;
+    }
+
+    /// 只把 [from, to) 这段时间记到当前活跃的周期上。
+    ///
+    /// 间隔超过两拍说明中间休眠过，不算使用；宁少不多。
+    fn credit_online(&mut self, from: DateTime<Local>, to: DateTime<Local>, cap: i64) {
+        let step = (to - from).num_seconds();
+        if step <= 0 || step > cap {
+            return;
+        }
+        if let Some(c) = self.active_mut() {
+            c.online_s += step;
+        }
+    }
+
+    /// 结算遗留边沿，严格按发生顺序：
+    /// 1. 插线时挂起的那段放电收尾（`pending_end`）；
+    /// 2. 拔线边沿（`pending_edge`）——收尾充电周期 + 开出放电周期。
+    ///
+    /// 第 1 步没完成时绝不做第 2 步，否则新开出来的放电周期会被当成"旧的"
+    /// 再收尾一次。任何一步写失败都原样留着，由调用方下一拍重试。
+    fn settle_pending(&mut self, cfg: &Config, at: DateTime<Local>, grace_s: i64) -> Result<()> {
+        if let Some(p) = self.pending_end.clone() {
+            if (at - p.at).num_seconds() >= grace_s {
+                self.close(cfg, p.at, Some(p.level), "", "plugged_in")?;
+                self.pending_end = None;
+            }
+        }
+        if let Some(e) = self.pending_edge {
+            if self.pending_end.is_none() {
+                self.finish_unplug(cfg, e.at, e.level)?;
+                self.pending_edge = None;
+            }
+        }
+        Ok(())
     }
 
     /// 拔线边沿的收尾：充电周期按拔线时刻与电量归档，然后开出放电周期。
@@ -555,7 +601,10 @@ impl CycleStore {
         };
         self.next_id += 1;
         self.current = Some(c);
-        self.persist(cfg)
+        self.persist(cfg)?;
+        // 分钟数已经写进放电周期，别再留给下一段
+        self.pending_charge_min = None;
+        Ok(())
     }
 
     /// 放电周期收尾。`forced_quality` 非空时覆盖周期本身的质量（例如 unknown_end）。
@@ -606,7 +655,9 @@ impl CycleStore {
         note: &str,
     ) -> Result<i64> {
         let Some(c) = self.charge.take() else {
-            return Ok(0);
+            // 已经收尾过（上一次走到 persist 才失败）：把当时算出的分钟数还回去，
+            // 否则紧随其后的放电周期会把 charge_min 记成 0
+            return Ok(self.pending_charge_min.unwrap_or(0));
         };
         let end = at.max(c.start_at);
         let duration = c.elapsed_s(end);
@@ -638,10 +689,14 @@ impl CycleStore {
             self.charge = Some(c);
             return Err(e);
         }
+        // 行已经进账：先把分钟数记下来。接下来如果 persist 失败，重试时
+        // `charge` 已是 None，靠这个值才能把时长传给放电周期。
+        let minutes = (duration / 60).max(0);
+        self.pending_charge_min = Some(minutes);
         // 终态要立刻落盘：失联收尾这条路径以前不写状态，重启后旧快照会把
-        // 已经入账的充电周期再恢复一次（审查 P1-02）
+        // 已经入账的充电周期再恢复一次
         self.persist(cfg)?;
-        Ok((duration / 60).max(0))
+        Ok(minutes)
     }
 
     /// 历史周期（按结束时间倒序）。
@@ -1308,6 +1363,117 @@ mod tests {
         let h = CycleStore::history(&c, 1);
         assert_eq!(h[0]["online_s"], 0, "旧行没有第 13 列，按 0 处理");
         assert_eq!(h[0]["kind"], "discharge", "旧行没有第 14 列，按放电处理");
+    }
+
+    /// 上一段放电收尾失败时，本拍的拔线边沿不能跟着一起丢：磁盘恢复后要用
+    /// 第一次看到拔线的时间与电量把充电周期补完，而不是用再下一拍的值。
+    #[test]
+    fn pending_discharge_failure_keeps_unplug_edge() {
+        let c = cfg("pending-then-edge");
+        let mut s = CycleStore::load(&c);
+
+        s.on_sample(&c, t(8, 0), 100, false).unwrap(); // 晚启动，记一个估计起点
+        s.on_sample(&c, t(9, 0), 95, true).unwrap(); // 插线：挂起放电收尾 + 开始充电
+
+        // 断盘：这一拍要做的两件事（收尾放电、收尾充电）都写不进去
+        let path = c.cycles_path();
+        std::fs::remove_file(&path).ok();
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(s.on_sample(&c, t(9, 10), 93, false).is_err());
+        std::fs::remove_dir_all(&path).unwrap();
+
+        // 磁盘恢复，下一拍电量已经掉到 89：补写必须用 9:10 / 93%
+        s.on_sample(&c, t(9, 15), 89, false).unwrap();
+
+        let charge = rows(&c, "charge");
+        assert_eq!(charge.len(), 1);
+        assert_eq!(charge[0][4], util::rfc3339(t(9, 10)), "终点是首次拔线时刻");
+        assert_eq!(charge[0][6], "93", "终点电量是首次拔线的读数，不是 89");
+        assert_eq!(charge[0][7], "600", "9:00→9:10");
+
+        let cur = s.current_json(t(9, 16), Some(89));
+        assert_eq!(cur["start_at"], util::rfc3339(t(9, 10)));
+        assert_eq!(
+            cur["start_level"], 93,
+            "新放电周期也用首次拔线的电量"
+        );
+    }
+
+    /// 补写那几拍的时间不能记到充电头上：拔线之后的时间属于新的放电周期。
+    #[test]
+    fn retry_does_not_credit_post_edge_time_to_charge() {
+        let mut c = cfg("edge-credit");
+        // 在线时长只累计两拍以内的间隔，把节拍调大一点，5 分钟的间隔才计入
+        c.tick_s = 300;
+        let mut s = CycleStore::load(&c);
+        s.on_sample(&c, t(9, 0), 100, true).unwrap();
+        s.on_sample(&c, t(9, 5), 100, true).unwrap();
+
+        let path = c.cycles_path();
+        std::fs::remove_file(&path).ok();
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(s.on_sample(&c, t(9, 10), 93, false).is_err());
+        std::fs::remove_dir_all(&path).unwrap();
+
+        // 5 分钟后才补写：这 5 分钟必须算在放电周期上，不能算进充电
+        s.on_sample(&c, t(9, 15), 93, false).unwrap();
+
+        let charge = rows(&c, "charge");
+        assert_eq!(charge[0][12], "600", "充电在线时长 9:00→9:10，不含拔线之后");
+        let cur = s.current_json(t(9, 16), Some(93));
+        assert_eq!(cur["online_text"], "5m", "拔线后这 5 分钟算放电");
+    }
+
+    /// 连续两拍都写不进去：恢复后既不能把拔线后的时间记到充电上，
+    /// 也不能把中间那段整段丢掉。
+    #[test]
+    fn repeated_failures_keep_credit_boundary() {
+        let mut c = cfg("edge-credit-twice");
+        c.tick_s = 300;
+        let mut s = CycleStore::load(&c);
+        s.on_sample(&c, t(9, 0), 100, true).unwrap();
+        s.on_sample(&c, t(9, 5), 100, true).unwrap();
+
+        let path = c.cycles_path();
+        std::fs::remove_file(&path).ok();
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(s.on_sample(&c, t(9, 10), 93, false).is_err());
+        assert!(s.on_sample(&c, t(9, 15), 93, false).is_err());
+        std::fs::remove_dir_all(&path).unwrap();
+
+        s.on_sample(&c, t(9, 20), 93, false).unwrap();
+
+        let charge = rows(&c, "charge");
+        assert_eq!(
+            charge[0][12], "600",
+            "充电只计到 9:10，拔线之后的时间归放电"
+        );
+        let cur = s.current_json(t(9, 21), Some(93));
+        assert_eq!(
+            cur["online_text"], "10m",
+            "9:10→9:20 这 10 分钟要完整算给放电周期"
+        );
+    }
+
+    /// 充电行已经入账、快照写失败时，充电分钟数要能被下一次重试接住。
+    #[test]
+    fn charge_minutes_survive_snapshot_failure() {
+        let c = cfg("charge-min");
+        let mut s = CycleStore::load(&c);
+        s.on_sample(&c, t(9, 0), 100, true).unwrap();
+
+        // 让 persist 失败、append 成功：把状态文件的位置占成一个目录
+        let state = c.cycle_state_path();
+        std::fs::remove_file(&state).ok();
+        std::fs::create_dir_all(&state).unwrap();
+        assert!(s.on_sample(&c, t(10, 0), 93, false).is_err());
+        assert_eq!(rows(&c, "charge").len(), 1, "充电行已经写进账本");
+        std::fs::remove_dir_all(&state).unwrap();
+
+        // 重试：充电周期已经不在内存里，但要记得它充了 60 分钟
+        s.on_sample(&c, t(10, 5), 93, false).unwrap();
+        let cur = s.current.as_ref().expect("放电周期应该已经开出");
+        assert_eq!(cur.charge_min, 60, "放电周期要带上充电时长");
     }
 
     /// 拔线重试必须用它自己的电量：中途重新插线不能被吞掉，也不能把新电量

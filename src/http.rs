@@ -376,7 +376,12 @@ fn save_config(app: &App, body: &str) -> Body {
         let detail = if rolled_back {
             "配置已回滚".to_string()
         } else {
-            format!("配置回滚未成功，{} 现在是新写入的内容", path.display())
+            // 写回失败时文件可能既不是旧内容、也不算完整的新内容，
+            // 所以只说"无法确认"，不要替用户断言磁盘上是什么
+            format!(
+                "回滚未成功，无法确认 {} 的磁盘内容，请检查或删除后重新保存",
+                path.display()
+            )
         };
         return json_resp(
             500,
@@ -425,7 +430,21 @@ fn save_config(app: &App, body: &str) -> Body {
 /// 只有"原本不存在"才删；原本存在却读不出来时宁可留着，也不销毁用户的配置。
 fn restore_config(path: &Path, prev: Option<&Vec<u8>>, existed: bool) -> bool {
     match prev {
-        Some(bytes) => std::fs::write(path, bytes).is_ok(),
+        // 回滚本身也要原子：直接覆盖写万一中途失败，文件会变成半截内容，
+        // 既不是旧配置也不是完整的新配置
+        Some(bytes) => {
+            let tmp = path.with_extension("json.rb");
+            if std::fs::write(&tmp, bytes).is_err() {
+                return false;
+            }
+            match std::fs::rename(&tmp, path) {
+                Ok(()) => true,
+                Err(_) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    false
+                }
+            }
+        }
         // 原本不存在：删掉新写的文件；已经不在磁盘上也算成功
         None if !existed => !path.exists() || std::fs::remove_file(path).is_ok(),
         // 原本存在却读不出来：没法恢复，如实返回失败
