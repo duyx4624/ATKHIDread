@@ -40,9 +40,14 @@ pub fn install() -> Result<String> {
 
 /// 把旧版"钉了 --data-dir"的自启命令迁移成新格式。
 ///
-/// 只在钉的目录**正是当前数据目录**时迁移：指向别处说明用户刻意把数据放在那里，
-/// 静默改写会让他的历史数据看起来"消失"。
-pub fn migrate_if_stale(current_data_dir: &Path) -> Result<bool> {
+/// `default_dir` 必须是**去掉命令行覆盖之后**程序会用的数据目录
+/// （即 `Config::load(&[])` 的解析结果），不是当前实例实际在用的目录：
+/// 当前实例可能正是靠 `--data-dir` 指到别处的，把命令里的 `--data-dir` 摘掉后
+/// 它会改读 config.json，目录就变了（审查 P2-07 第二轮）。
+///
+/// 只有两者一致才迁移；不一致说明这条旧命令是"刻意钉住当前目录"，
+/// 保持原样反而更安全——下次在设置页保存配置时会按新格式重写。
+pub fn migrate_if_stale(default_dir: &Path) -> Result<bool> {
     let Some(cmd) = status()? else {
         return Ok(false);
     };
@@ -50,9 +55,9 @@ pub fn migrate_if_stale(current_data_dir: &Path) -> Result<bool> {
         return Ok(false);
     };
     let pinned = std::path::absolute(&pinned).unwrap_or(pinned);
-    let current = std::path::absolute(current_data_dir)
-        .unwrap_or_else(|_| current_data_dir.to_path_buf());
-    if !same_path(&pinned, &current) {
+    let fallback =
+        std::path::absolute(default_dir).unwrap_or_else(|_| default_dir.to_path_buf());
+    if !same_path(&pinned, &fallback) {
         return Ok(false);
     }
     install()?;

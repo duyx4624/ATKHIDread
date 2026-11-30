@@ -91,6 +91,9 @@ pub struct CycleStore {
     next_id: u64,
     /// 上次把进行中周期落盘的时刻；None 表示本进程还没落过
     last_persist: Option<DateTime<Local>>,
+    /// 拔线那一拍的时刻：第一次观测到就记下，写盘失败重试时仍沿用它，
+    /// 否则每失败一拍就把周期边界往后推一拍（审查 P1-03 第二轮）
+    pending_unplug: Option<DateTime<Local>>,
 }
 
 impl CycleStore {
@@ -109,6 +112,7 @@ impl CycleStore {
             offline_since: None,
             next_id,
             last_persist: None,
+            pending_unplug: None,
         };
 
         // BOM 容忍：迁移脚本旧版用 PowerShell 的 Set-Content -Encoding UTF8 写过
@@ -353,7 +357,10 @@ impl CycleStore {
             }
         }
 
-        let prev = self.last_wired.replace(wired);
+        // 只是"看一眼"上一拍的有线状态，**先不推进**：跳变处理完、写盘成功之后
+        // 才更新 last_wired。否则拔线这一拍归档失败时，下一拍变成 (false, false)
+        // 走空分支，充电周期再也收不了尾（审查 P1-03 第二轮）
+        let prev = self.last_wired;
         let grace_s = cfg.cycle_debounce_min as i64 * 60;
 
         // ① 挂起的插线收尾：先看防抖窗口过没过，**再**按有线状态决定确认还是撤销。
@@ -398,28 +405,36 @@ impl CycleStore {
                     self.start_charge(at, edge_level);
                 }
             }
-            // 拔线：先给充电周期收尾（`charge_min` 供放电周期引用），再开放电周期
+            // 拔线：先给充电周期收尾（`charge_min` 供放电周期引用），再开放电周期。
+            // 时刻用"第一次看到拔线"那一拍，重试时不往后漂
             (Some(true), false) if !jitter => {
-                let charge_min = self.close_charge(cfg, at, Some(level), "", "unplugged")?;
-                self.open(cfg, at, level, quality_for(cfg, level), charge_min)?;
+                let unplug_at = *self.pending_unplug.get_or_insert(at);
+                let charge_min =
+                    self.close_charge(cfg, unplug_at, Some(level), "", "unplugged")?;
+                self.open(cfg, unplug_at, level, quality_for(cfg, level), charge_min)?;
             }
             // 服务晚于拔线启动：没有进行中的周期只能记一个估计起点。
             // 若状态里还留着充电周期（旧版状态没有 last_wired），先按拔线收尾
             (None, false) => {
+                let unplug_at = *self.pending_unplug.get_or_insert(at);
                 if self.charge.is_some() {
-                    let charge_min = self.close_charge(cfg, at, Some(level), "", "unplugged")?;
+                    let charge_min =
+                        self.close_charge(cfg, unplug_at, Some(level), "", "unplugged")?;
                     if self.current.is_none() {
-                        self.open(cfg, at, level, quality_for(cfg, level), charge_min)?;
+                        self.open(cfg, unplug_at, level, quality_for(cfg, level), charge_min)?;
                     }
                 } else if self.current.is_none() {
-                    self.open(cfg, at, level, "estimated", 0)?;
+                    self.open(cfg, unplug_at, level, "estimated", 0)?;
                 }
             }
             _ => {}
         }
 
-        // last_wired 决定重启后第一次采样走哪个分支，跳变时必须落盘
+        // 跳变真正处理完（归档写成功）才推进 last_wired 并落盘。
+        // 中途失败会在上面 `?` 返回，last_wired 保持旧值，下一拍重走同一分支
         if prev != Some(wired) {
+            self.last_wired = Some(wired);
+            self.pending_unplug = None;
             self.persist(cfg)?;
             self.last_persist = Some(at);
         }
@@ -1264,6 +1279,35 @@ mod tests {
         let h = CycleStore::history(&c, 1);
         assert_eq!(h[0]["online_s"], 0, "旧行没有第 13 列，按 0 处理");
         assert_eq!(h[0]["kind"], "discharge", "旧行没有第 14 列，按放电处理");
+    }
+
+    /// 审查 P1-03 第二轮：拔线那一拍归档失败，不能把 last_wired 提前推进，
+    /// 否则后续无线样本都走空分支，充电周期永远收不了尾；重试也不该让边界后漂。
+    #[test]
+    fn unplug_retry_keeps_original_boundary() {
+        let c = cfg("unplug-retry");
+        let mut s = CycleStore::load(&c);
+        s.on_sample(&c, t(9, 0), 100, true).unwrap(); // 插线充电
+
+        // 断盘：cycles.csv 变成目录，拔线这一拍的归档必然失败
+        let path = c.cycles_path();
+        std::fs::remove_file(&path).ok();
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(s.on_sample(&c, t(10, 0), 90, false).is_err());
+
+        // 盘恢复，下一拍仍是无线：必须重走拔线分支，且边界仍是首次观测到的 10:00
+        std::fs::remove_dir_all(&path).unwrap();
+        s.on_sample(&c, t(10, 5), 90, false).unwrap();
+
+        let charge = rows(&c, "charge");
+        assert_eq!(charge.len(), 1, "充电周期要补上");
+        assert_eq!(
+            charge[0][4],
+            util::rfc3339(t(10, 0)),
+            "终点是第一次看到拔线的那一拍，不是重试的那一拍"
+        );
+        let cur = s.current_json(t(10, 6), Some(90));
+        assert_eq!(cur["start_at"], util::rfc3339(t(10, 0)));
     }
 
     /// 审查 P1-03：防抖窗口已过、这一拍恰好已经拔线，两个周期都要正常结算。

@@ -222,12 +222,23 @@ elseif ($Mode -eq 'adopt') {
     }
     if (-not $target) { throw "没找到要接续的放电周期（CycleId=$CycleId）" }
 
-    # 覆盖进行中的状态是破坏性操作：必须显式声明
+    # 覆盖进行中的状态是破坏性操作：必须显式声明。
+    # 进行中的周期可能是放电（id）也可能是**只充电**（charge_id）——
+    # 只看 id 会漏掉"正在充电、还没开始放电"的快照（审查 P1-05 第二轮）。
     if (Test-Path $statePath) {
         $cur = $null
         try { $cur = Get-Content $statePath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $cur = $null }
-        if ($null -ne $cur -and $null -ne $cur.id -and -not $ReplaceCurrent) {
-            throw "cycle-state.json 里已有进行中的周期 #$($cur.id)，adopt 会覆盖它。确认要替换请加 -ReplaceCurrent。"
+        if ($null -ne $cur) {
+            $curId = [int64]0
+            $curChargeId = [int64]0
+            if ($null -ne $cur.id) { [void][int64]::TryParse([string]$cur.id, [ref]$curId) }
+            if ($null -ne $cur.charge_id) { [void][int64]::TryParse([string]$cur.charge_id, [ref]$curChargeId) }
+            if (($curId -gt 0 -or $curChargeId -gt 0) -and -not $ReplaceCurrent) {
+                $names = @()
+                if ($curId -gt 0) { $names += "放电 #$curId" }
+                if ($curChargeId -gt 0) { $names += "充电 #$curChargeId" }
+                throw ("cycle-state.json 里已有进行中的周期（" + ($names -join '、') + "），adopt 会覆盖它。确认要替换请加 -ReplaceCurrent。")
+            }
         }
     }
 

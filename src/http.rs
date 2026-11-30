@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -327,7 +328,11 @@ fn save_config(app: &App, body: &str) -> Body {
     }
 
     // 回滚用：配置写坏之前的样子
-    let prev = crate::config::config_path().and_then(|p| std::fs::read(p).ok());
+    // 回滚需要两件事：原来的字节（读得到才有），以及"原本到底有没有这个文件"。
+    // 首次保存时文件本来不存在，回滚就得把它删掉——只写回旧字节是不够的。
+    let cfg_path = crate::config::config_path();
+    let existed = cfg_path.as_ref().map(|p| p.exists()).unwrap_or(false);
+    let prev = cfg_path.as_ref().and_then(|p| std::fs::read(p).ok());
     let path = match next.save() {
         Ok(p) => p,
         Err(e) => {
@@ -341,29 +346,38 @@ fn save_config(app: &App, body: &str) -> Body {
 
     // 自启命令里只有 exe + `serve --autostart`，数据目录由这份配置决定。
     // 命令与注册表里的不同才重写：改了数据目录/换了 exe 位置能跟上，
-    // 其余情况不白动注册表（写注册表失败不该让一次无辜的保存报错）。
-    if want {
+    // 其余情况不白动注册表。
+    //
+    // 配置与注册表是一个事务：**任何一步失败都回滚配置并明确报错**。
+    // 以前关闭自启失败会被 `let _ =` 吞掉、照样回 200，用户以为关掉了其实没关
+    // （审查 P2-08 第二轮）。
+    let auto_result = if want {
         let desired = autostart::command().unwrap_or_default();
         let current = if has_auto {
             autostart::status().ok().flatten()
         } else {
             None
         };
-        if current.as_deref() != Some(desired.as_str()) {
-            if let Err(e) = set_autostart(true) {
-                // 配置写了、注册表没写成功：回滚配置，别留"文件改了但没生效"的半截状态
-                if let Some(bytes) = prev {
-                    let _ = std::fs::write(&path, bytes);
-                }
-                crate::SHUTTING_DOWN.store(false, Ordering::SeqCst);
-                return json_resp(
-                    500,
-                    &json!({"ok": false, "error": format!("设置开机自启失败：{e:#}")}),
-                );
-            }
+        if current.as_deref() == Some(desired.as_str()) {
+            Ok(())
+        } else {
+            set_autostart(true)
         }
     } else if has_auto {
-        let _ = set_autostart(false);
+        set_autostart(false)
+    } else {
+        Ok(())
+    };
+    if let Err(e) = auto_result {
+        restore_config(&path, prev.as_ref(), existed);
+        crate::SHUTTING_DOWN.store(false, Ordering::SeqCst);
+        return json_resp(
+            500,
+            &json!({
+                "ok": false,
+                "error": format!("设置开机自启失败（配置已回滚）：{e:#}"),
+            }),
+        );
     }
 
     // 监听地址变了：新实例不再答复旧地址，页面必须被明确告知去新地址，
@@ -394,6 +408,23 @@ fn save_config(app: &App, body: &str) -> Body {
             "autostart": want,
         }),
     )
+}
+
+/// 把配置文件恢复成保存前的样子。
+///
+/// 首次保存时本来就没有这个文件：回滚要把它**删掉**，否则下次启动会悄悄
+/// 应用一份用户以为"保存失败"的配置（审查 P2-08 第二轮）。
+/// 只有"原本不存在"才删；原本存在却读不出来时宁可留着，也不销毁用户的配置。
+fn restore_config(path: &Path, prev: Option<&Vec<u8>>, existed: bool) {
+    match prev {
+        Some(bytes) => {
+            let _ = std::fs::write(path, bytes);
+        }
+        None if !existed => {
+            let _ = std::fs::remove_file(path);
+        }
+        None => {}
+    }
 }
 
 fn set_autostart(want: bool) -> Result<()> {
@@ -1135,10 +1166,16 @@ function placeTip(tip,host,x,y){
   tip.style.left=left+'px';
   tip.style.top=top+'px';
 }
-// 业务日偏移：以该列自己的 04:00 为原点。
-// 旧写法把"本地 04:00"一律映射成 0，于是上一列"03:30→04:00"的终点被画回顶端，
-// 半小时的色块缩成 3 像素细线（审查 P2-10）。按列起点算，终点自然落在 24。
-function segOff(dateStr,ts){const t=new Date(dateStr+'T04:00:00').getTime()/1000;return (ts-t)/3600;}
+// 业务日偏移（小时，映射到统一的 24 小时轴）。
+// 1) 以该列自己的 04:00 为原点：旧写法把 04:00 一律映射成 0，上一列
+//    "03:30→04:00"的终点被画回顶端，半小时色块缩成 3 像素（审查 P2-10）。
+// 2) 用这一天真实长度归一化：夏令时切换日是 23/25 小时，固定除以 3600
+//    会把多出来的那小时挤到轴末端甚至截掉（审查 P2-10 第二轮）。
+function segOff(day,ts){
+  const t=new Date(day.date+'T04:00:00').getTime()/1000;
+  const spanSec=day.span_s||86400;
+  return (ts-t)/spanSec*24;
+}
 function hourLabel(off){return String((4+off)%24).padStart(2,'0')+':00';}
 function hhmm(t){const d=new Date(t*1000);return String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0');}
 
@@ -1155,8 +1192,8 @@ function drawWeek(cv,week,height){
   const colW=(W-padL-padR)/7,plotH=H-padT-padB;
   // 每列用自己的业务日起点换算纵坐标：跨 04:00 的区间终点才不会绕回顶端
   // 纵坐标先夹到本列的可视时段 [from,to]：色块可以画到轴线末端，但不会溢到刻度外
-  const offOf=(dateStr,ts)=>Math.min(to,Math.max(from,segOff(dateStr,ts)));
-  const yOf=(dateStr,ts)=>padT+(offOf(dateStr,ts)-from)/span*plotH;
+  const offOf=(day,ts)=>Math.min(to,Math.max(from,segOff(day,ts)));
+  const yOf=(day,ts)=>padT+(offOf(day,ts)-from)/span*plotH;
   const todayIdx=week.days.findIndex(d=>d.date===week.today);
 
   // 今天列底色
@@ -1206,7 +1243,7 @@ function drawWeek(cv,week,height){
   week.days.forEach((d,i)=>{
     const x=padL+i*colW+3, w=Math.max(2,colW-6);
     for(const seg of d.segments){
-      const y1=yOf(d.date,seg[0]),y2=yOf(d.date,seg[1]),bh=Math.max(3,y2-y1);
+      const y1=yOf(d,seg[0]),y2=yOf(d,seg[1]),bh=Math.max(3,y2-y1);
       ctx.fillStyle=i===todayIdx?'rgba(24,95,165,.5)':'rgba(24,95,165,.28)';
       rrect(ctx,x,y1,w,bh,Math.min(3,w/4));
       blocks.push({x:x,y:y1,w:w,h:bh,day:d.date,s:seg[0],e:seg[1]});
@@ -1215,7 +1252,7 @@ function drawWeek(cv,week,height){
 
   // 当前时间线
   if(todayIdx>=0){
-    const nh=segOff(week.today,Date.now()/1000);   // 必须在今天这一列自己的业务日坐标里算
+    const nh=segOff(week.days[todayIdx],Date.now()/1000);  // 今天这一列自己的坐标
     if(nh>=from&&nh<=to){
       const yy=padT+(nh-from)/span*plotH;
       ctx.strokeStyle='#e5533d';ctx.lineWidth=1.5;
@@ -1290,8 +1327,8 @@ function drawWeekWide(host,week,opts){
   week.days.forEach((d,i)=>{
     const x=i*colW+2,w=colW-4;
     for(const seg of d.segments){
-      const o1=Math.min(to,Math.max(from,segOff(d.date,seg[0])));
-      const o2=Math.min(to,Math.max(from,segOff(d.date,seg[1])));
+      const o1=Math.min(to,Math.max(from,segOff(d,seg[0])));
+      const o2=Math.min(to,Math.max(from,segOff(d,seg[1])));
       const y1=padT+(o1-from)/span*plotH;
       const y2=padT+(o2-from)/span*plotH;
       const bh=Math.max(3,y2-y1);
@@ -1302,7 +1339,7 @@ function drawWeekWide(host,week,opts){
   });
 
   if(todayIdx>=0){
-    const nh=segOff(week.today,Date.now()/1000);
+    const nh=segOff(week.days[todayIdx],Date.now()/1000);
     if(nh>=from&&nh<=to){
       const yy=padT+(nh-from)/span*plotH;
       ctx.strokeStyle='#e5533d';ctx.lineWidth=1.5;

@@ -176,6 +176,11 @@ impl App {
         // 1. 系统挂起检测：PC 睡过一觉，不能用这段空档判定鼠标离线
         let resume_gap = {
             let mut g = self.inner.lock().unwrap();
+            // 每拍都补写积压的会话行：设备离线、会话早已收尾时也要补，
+            // 否则一次写盘失败会让那一段永远躺在内存里，直到进程退出才彻底消失
+            if let Err(e) = g.sessions.flush(&self.cfg) {
+                eprintln!("会话补写失败（队列 {} 条）：{e:#}", g.sessions.pending_len());
+            }
             let mut gap_out = None;
             if let Some(prev) = g.last_tick {
                 let gap = (now - prev).num_seconds();
@@ -663,6 +668,10 @@ impl App {
             total += day_total;
             days_out.push(json!({
                 "date": (start_date + CDur::days(i as i64)).format("%Y-%m-%d").to_string(),
+                // 这一天实际有多少秒：夏令时切换日是 23 或 25 小时。
+                // 前端用 ds/span_s*24 把它归一化到统一的 24 小时轴上，
+                // 否则 25 小时日多出来的那一小时会被压到轴末端（审查 P2-10 第二轮）
+                "span_s": d1 - d0,
                 "segments": items,
                 "total_s": day_total,
             }));

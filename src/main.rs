@@ -93,11 +93,13 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     // 先绑定端口：端口被占用时立即失败，而不是静默跑在后台。
     // 顺序很关键——放在清理、预热与账本恢复之前，否则"启动失败"也会顺手
     // 清理历史文件、归档会话（审查 P2-16）。
-    let server = http::bind(&cfg)?;
+    let server = bind_server(&cfg)?;
 
     // 自启命令已改成不带 --data-dir（数据目录由 config.json 决定）。
-    // 旧注册项若指的就是当前数据目录，顺手迁移；指向别处的不动，以免动了别人的数据。
-    if let Err(e) = autostart::migrate_if_stale(&cfg.data_dir) {
+    // 迁移的判据是"摘掉覆盖参数后会用哪个目录"，不是"当前实例在用哪个目录"：
+    // 当前实例可能正是靠 --data-dir 指到别处的，两者不同就不能动这条命令。
+    let default_dir = Config::load(&[]).map(|c| c.data_dir).unwrap_or_else(|_| cfg.data_dir.clone());
+    if let Err(e) = autostart::migrate_if_stale(&default_dir) {
         eprintln!("迁移自启命令失败：{e:#}");
     }
 
@@ -145,6 +147,30 @@ fn cmd_serve(args: &[String]) -> Result<()> {
         park();
     }
     Ok(())
+}
+
+/// 绑定监听端口。
+///
+/// 重启出来的子进程要多等一会儿：旧实例释放互斥量之后，进程真正退出之前
+/// 还可能握着一小段时间的监听套接字。子进程这时绑定会撞 `AddrInUse`，
+/// 一失败就退出等于把服务停了（审查 P2-16 第二轮）。
+/// 手动启动不重试——端口真被别的程序占着就该立刻报错。
+fn bind_server(cfg: &Config) -> Result<tiny_http::Server> {
+    let restarting = std::env::var_os("HIDREAD_RESTART").is_some();
+    let attempts = if restarting { 40 } else { 1 };
+    let mut last = None;
+    for i in 0..attempts {
+        match http::bind(cfg) {
+            Ok(server) => return Ok(server),
+            Err(e) => {
+                last = Some(e);
+                if i + 1 < attempts {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| anyhow::anyhow!("绑定监听端口失败")))
 }
 
 /// 主线程停住（没有托盘时）。
