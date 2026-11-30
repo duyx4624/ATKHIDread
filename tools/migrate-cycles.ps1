@@ -224,19 +224,29 @@ elseif ($Mode -eq 'adopt') {
 
     # 覆盖进行中的状态是破坏性操作：必须显式声明。
     # 进行中的周期可能是放电（id）也可能是**只充电**（charge_id）——
-    # 只看 id 会漏掉"正在充电、还没开始放电"的快照（审查 P1-05 第二轮）。
+    # 只看 id 会漏掉"正在充电、还没开始放电"的快照。
+    # 0.2.9 之前的快照没有 charge_id，只有 charge_started_unix / charge_start_unix，
+    # 运行时依然能把它恢复成充电周期，所以这里也要一并识别。
     if (Test-Path $statePath) {
         $cur = $null
         try { $cur = Get-Content $statePath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $cur = $null }
         if ($null -ne $cur) {
             $curId = [int64]0
             $curChargeId = [int64]0
+            $legacyCharge = [int64]0
             if ($null -ne $cur.id) { [void][int64]::TryParse([string]$cur.id, [ref]$curId) }
             if ($null -ne $cur.charge_id) { [void][int64]::TryParse([string]$cur.charge_id, [ref]$curChargeId) }
-            if (($curId -gt 0 -or $curChargeId -gt 0) -and -not $ReplaceCurrent) {
+            foreach ($k in @('charge_start_unix', 'charge_started_unix')) {
+                if ($null -ne $cur.$k) {
+                    $ts = [int64]0
+                    if ([int64]::TryParse([string]$cur.$k, [ref]$ts) -and $ts -gt 0) { $legacyCharge = $ts }
+                }
+            }
+            if (($curId -gt 0 -or $curChargeId -gt 0 -or $legacyCharge -gt 0) -and -not $ReplaceCurrent) {
                 $names = @()
                 if ($curId -gt 0) { $names += "放电 #$curId" }
                 if ($curChargeId -gt 0) { $names += "充电 #$curChargeId" }
+                if ($legacyCharge -gt 0) { $names += '充电（旧格式快照）' }
                 throw ("cycle-state.json 里已有进行中的周期（" + ($names -join '、') + "），adopt 会覆盖它。确认要替换请加 -ReplaceCurrent。")
             }
         }

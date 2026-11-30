@@ -369,13 +369,21 @@ fn save_config(app: &App, body: &str) -> Body {
         Ok(())
     };
     if let Err(e) = auto_result {
-        restore_config(&path, prev.as_ref(), existed);
+        // 回滚本身也可能失败（文件被占用 / 目录只读）。那种情况下不能对用户
+        // 说"已回滚"——他需要知道磁盘上现在是新配置。
+        let rolled_back = restore_config(&path, prev.as_ref(), existed);
         crate::SHUTTING_DOWN.store(false, Ordering::SeqCst);
+        let detail = if rolled_back {
+            "配置已回滚".to_string()
+        } else {
+            format!("配置回滚未成功，{} 现在是新写入的内容", path.display())
+        };
         return json_resp(
             500,
             &json!({
                 "ok": false,
-                "error": format!("设置开机自启失败（配置已回滚）：{e:#}"),
+                "rolled_back": rolled_back,
+                "error": format!("设置开机自启失败（{detail}）：{e:#}"),
             }),
         );
     }
@@ -415,15 +423,13 @@ fn save_config(app: &App, body: &str) -> Body {
 /// 首次保存时本来就没有这个文件：回滚要把它**删掉**，否则下次启动会悄悄
 /// 应用一份用户以为"保存失败"的配置（审查 P2-08 第二轮）。
 /// 只有"原本不存在"才删；原本存在却读不出来时宁可留着，也不销毁用户的配置。
-fn restore_config(path: &Path, prev: Option<&Vec<u8>>, existed: bool) {
+fn restore_config(path: &Path, prev: Option<&Vec<u8>>, existed: bool) -> bool {
     match prev {
-        Some(bytes) => {
-            let _ = std::fs::write(path, bytes);
-        }
-        None if !existed => {
-            let _ = std::fs::remove_file(path);
-        }
-        None => {}
+        Some(bytes) => std::fs::write(path, bytes).is_ok(),
+        // 原本不存在：删掉新写的文件；已经不在磁盘上也算成功
+        None if !existed => !path.exists() || std::fs::remove_file(path).is_ok(),
+        // 原本存在却读不出来：没法恢复，如实返回失败
+        None => false,
     }
 }
 

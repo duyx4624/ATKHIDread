@@ -17,6 +17,13 @@ use serde_json::{json, Value};
 use crate::config::Config;
 use crate::util;
 
+/// 待写队列里的拔线边沿：时间与电量都取自"第一次观测到拔线"的那一拍。
+#[derive(Debug, Clone, Copy)]
+struct PendingEdge {
+    at: DateTime<Local>,
+    level: u8,
+}
+
 /// 周期类型。落盘为 CSV 第 14 列，旧行没有这一列，按放电处理。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -91,9 +98,11 @@ pub struct CycleStore {
     next_id: u64,
     /// 上次把进行中周期落盘的时刻；None 表示本进程还没落过
     last_persist: Option<DateTime<Local>>,
-    /// 拔线那一拍的时刻：第一次观测到就记下，写盘失败重试时仍沿用它，
-    /// 否则每失败一拍就把周期边界往后推一拍（审查 P1-03 第二轮）
-    pending_unplug: Option<DateTime<Local>>,
+    /// 已经决定、但还没写进账本的拔线边沿：记完整的时间与电量。
+    ///
+    /// 只记时间是不够的——重试时若拿新样本的电量配旧时间，同一条记录就被
+    /// 拼成了两段样本（旧电量 vs 新电量），中间的重新插线也会被吞掉。
+    pending_edge: Option<PendingEdge>,
 }
 
 impl CycleStore {
@@ -112,7 +121,7 @@ impl CycleStore {
             offline_since: None,
             next_id,
             last_persist: None,
-            pending_unplug: None,
+            pending_edge: None,
         };
 
         // BOM 容忍：迁移脚本旧版用 PowerShell 的 Set-Content -Encoding UTF8 写过
@@ -357,9 +366,19 @@ impl CycleStore {
             }
         }
 
+        // ⓪ 上一拍决定要执行的拔线边沿如果没写进账本，先用**它自己的**时间和电量
+        //    补完，再处理本拍。否则重试会拿这次的电量配上次的时间，中间的重新
+        //    插线也记不下来（审查 P1-03 第三轮）。
+        if let Some(e) = self.pending_edge.take() {
+            if let Err(err) = self.finish_unplug(cfg, e.at, e.level) {
+                self.pending_edge = Some(e);
+                return Err(err);
+            }
+        }
+
         // 只是"看一眼"上一拍的有线状态，**先不推进**：跳变处理完、写盘成功之后
         // 才更新 last_wired。否则拔线这一拍归档失败时，下一拍变成 (false, false)
-        // 走空分支，充电周期再也收不了尾（审查 P1-03 第二轮）
+        // 走空分支，充电周期再也收不了尾
         let prev = self.last_wired;
         let grace_s = cfg.cycle_debounce_min as i64 * 60;
 
@@ -406,35 +425,33 @@ impl CycleStore {
                 }
             }
             // 拔线：先给充电周期收尾（`charge_min` 供放电周期引用），再开放电周期。
-            // 时刻用"第一次看到拔线"那一拍，重试时不往后漂
+            // 失败就把完整边沿（时间 + 电量）留成待办，下一拍原样重试
             (Some(true), false) if !jitter => {
-                let unplug_at = *self.pending_unplug.get_or_insert(at);
-                let charge_min =
-                    self.close_charge(cfg, unplug_at, Some(level), "", "unplugged")?;
-                self.open(cfg, unplug_at, level, quality_for(cfg, level), charge_min)?;
+                if let Err(err) = self.finish_unplug(cfg, at, level) {
+                    self.pending_edge = Some(PendingEdge { at, level });
+                    return Err(err);
+                }
             }
             // 服务晚于拔线启动：没有进行中的周期只能记一个估计起点。
             // 若状态里还留着充电周期（旧版状态没有 last_wired），先按拔线收尾
             (None, false) => {
-                let unplug_at = *self.pending_unplug.get_or_insert(at);
                 if self.charge.is_some() {
-                    let charge_min =
-                        self.close_charge(cfg, unplug_at, Some(level), "", "unplugged")?;
+                    let charge_min = self.close_charge(cfg, at, Some(level), "", "unplugged")?;
                     if self.current.is_none() {
-                        self.open(cfg, unplug_at, level, quality_for(cfg, level), charge_min)?;
+                        self.open(cfg, at, level, quality_for(cfg, level), charge_min)?;
                     }
                 } else if self.current.is_none() {
-                    self.open(cfg, unplug_at, level, "estimated", 0)?;
+                    self.open(cfg, at, level, "estimated", 0)?;
                 }
             }
             _ => {}
         }
 
         // 跳变真正处理完（归档写成功）才推进 last_wired 并落盘。
-        // 中途失败会在上面 `?` 返回，last_wired 保持旧值，下一拍重走同一分支
-        if prev != Some(wired) {
+        // finish_unplug 自己已经推进过，这里靠"内存状态和本拍是否一致"判断，
+        // 不会重复写；中途失败会在上面返回，last_wired 保持旧值，下一拍重走
+        if self.last_wired != Some(wired) {
             self.last_wired = Some(wired);
-            self.pending_unplug = None;
             self.persist(cfg)?;
             self.last_persist = Some(at);
         }
@@ -498,6 +515,18 @@ impl CycleStore {
             charge_min: 0,
         });
         self.next_id += 1;
+    }
+
+    /// 拔线边沿的收尾：充电周期按拔线时刻与电量归档，然后开出放电周期。
+    ///
+    /// 两个动作都幂等：充电周期收尾成功后 `charge` 已清空，重试只会补开放电周期，
+    /// 不会写出第二条充电记录。
+    fn finish_unplug(&mut self, cfg: &Config, at: DateTime<Local>, level: u8) -> Result<()> {
+        let charge_min = self.close_charge(cfg, at, Some(level), "", "unplugged")?;
+        self.last_wired = Some(false);
+        self.open(cfg, at, level, quality_for(cfg, level), charge_min)?;
+        self.last_persist = Some(at);
+        Ok(())
     }
 
     fn open(
@@ -1279,6 +1308,38 @@ mod tests {
         let h = CycleStore::history(&c, 1);
         assert_eq!(h[0]["online_s"], 0, "旧行没有第 13 列，按 0 处理");
         assert_eq!(h[0]["kind"], "discharge", "旧行没有第 14 列，按放电处理");
+    }
+
+    /// 拔线重试必须用它自己的电量：中途重新插线不能被吞掉，也不能把新电量
+    /// 写进旧边沿的那条记录。
+    #[test]
+    fn pending_unplug_keeps_its_own_level() {
+        let c = cfg("edge-level");
+        let mut s = CycleStore::load(&c);
+        s.on_sample(&c, t(9, 0), 100, true).unwrap(); // 插线充电
+
+        // 断盘：10:00 拔线（93%）这一拍归档失败
+        let path = c.cycles_path();
+        std::fs::remove_file(&path).ok();
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(s.on_sample(&c, t(10, 0), 93, false).is_err());
+        std::fs::remove_dir_all(&path).unwrap();
+
+        // 盘恢复后又插上：先按 10:00 / 93% 补完旧边沿，再记录这次插线
+        s.on_sample(&c, t(10, 5), 93, true).unwrap();
+        let charge = rows(&c, "charge");
+        assert_eq!(charge.len(), 1);
+        assert_eq!(
+            charge[0][6], "93",
+            "终点电量必须是第一次拔线时的读数，不能用后来的 100%"
+        );
+        assert_eq!(charge[0][4], util::rfc3339(t(10, 0)));
+        assert_eq!(charge[0][7], "3600", "9:00→10:00");
+
+        // 这次插线没有被吞掉：11:00 拔线按正常流程收尾
+        s.on_sample(&c, t(11, 0), 100, false).unwrap();
+        assert_eq!(rows(&c, "discharge").len(), 1, "10:00→10:05 那段放电");
+        assert_eq!(rows(&c, "charge").len(), 2, "10:05→11:00 这次充电要入账");
     }
 
     /// 审查 P1-03 第二轮：拔线那一拍归档失败，不能把 last_wired 提前推进，

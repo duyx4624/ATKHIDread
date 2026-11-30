@@ -185,11 +185,16 @@ impl SessionStore {
 
         let stale_after = (cfg.tick_s as i64 * 3).max(180);
         if (Local::now() - last_at).num_seconds() > stale_after {
-            // 服务/机器停过：按最后观测收尾。**追加成功才删快照**，
-            // 写失败时留着文件，下次启动还能重试（审查 P1-01）
+            // 服务/机器停过：按最后观测收尾。追加成功才删快照；
+            // 失败就把这一行**排进待写队列**——只留文件是不够的，
+            // 首拍的 flush 看到"没有进行中的会话"会顺手把快照删掉，
+            // 那一行就再也没有第二次机会了。
             let line = Self::row(&session, last_at.max(wake_at), "service_stop");
-            if util::append_line(&cfg.sessions_path(), &line).is_ok() {
-                let _ = std::fs::remove_file(cfg.session_state_path());
+            match util::append_line(&cfg.sessions_path(), &line) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(cfg.session_state_path());
+                }
+                Err(_) => store.pending.push_back(line),
             }
             return store;
         }
@@ -290,7 +295,8 @@ impl SessionStore {
             util::append_line(&cfg.sessions_path(), line)?;
             self.pending.pop_front();
         }
-        if self.open.is_none() && self.resume.is_none() {
+        // 只有"没有进行中的会话、也没有积压的行"才说明快照已经没有用处
+        if self.open.is_none() && self.resume.is_none() && self.pending.is_empty() {
             let _ = std::fs::remove_file(cfg.session_state_path());
         }
         Ok(())
@@ -673,11 +679,12 @@ impl SessionStore {
                     .unwrap_or(now),
                 win_to,
             );
-            // 业务日按半开区间 [d0, d1)：恰好落在 04:00 的那个采样点只属于新的一天，
-            // 否则同一行电量会被前后两天各算一次（审查 P2-09 第二轮）
-            points.retain(|p| p.at.timestamp() < d1);
+            // 电量归属按半开区间 [d0, d1)：恰好落在 04:00 的点只属于新的一天。
+            // 但**有线时长**要用这个点当右端点——03:55 有线、04:00 拔线，
+            // 那 5 分钟属于前一天。两者口径不同，不能一刀切地过滤掉。
+            let own = |p: &crate::history::Point| p.at.timestamp() < d1;
 
-            let levels: Vec<u8> = points.iter().filter_map(|p| p.level).collect();
+            let levels: Vec<u8> = points.iter().filter(|p| own(p)).filter_map(|p| p.level).collect();
 
             // 有线时长按"相邻采样点的时间差"累计，而不是"行数 × tick"：
             // 历史行只在值变化或基线间隔才写，稳定插线时行数远少于 tick 数。
@@ -687,14 +694,15 @@ impl SessionStore {
             let cap = cfg.history_interval_s as i64 + cfg.tick_s.max(5) as i64;
             let mut wired_s = 0i64;
             for w in points.windows(2) {
-                if w[0].wired && w[0].online {
+                // 左端点必须在业务日内；右端点允许是恰好 04:00 的那一个
+                if w[0].wired && w[0].online && own(&w[0]) {
                     let step = (w[1].at - w[0].at).num_seconds();
                     wired_s += step.clamp(0, cap);
                 }
             }
             // 末点外推：只推到这里还剩多少时间，别把一个完整节拍糊到业务日之外
             if let Some(last) = points.last() {
-                if last.wired && last.online {
+                if last.wired && last.online && own(last) {
                     let tail = (win_end - last.at.timestamp()).clamp(0, cfg.tick_s as i64);
                     wired_s += tail;
                 }
@@ -1069,6 +1077,74 @@ mod tests {
             state_before,
             "进行中会话的状态文件不能被改写"
         );
+    }
+
+    /// 启动归档失败不能把记录连同快照一起丢掉：那一行要进队列，首拍补写。
+    #[test]
+    fn startup_archive_failure_keeps_record() {
+        let c = cfg("startup-fail");
+        let last = Local::now() - ChronoDuration::hours(10);
+        util::write_json_atomic(
+            &c.session_state_path(),
+            &json!({
+                "id": 7,
+                "wake_at": util::rfc3339(last - ChronoDuration::hours(1)),
+                "wake_unix": util::unix(last - ChronoDuration::hours(1)),
+                "last_seen_unix": util::unix(last),
+            }),
+        )
+        .unwrap();
+
+        // 断盘：sessions.csv 变成一个目录
+        std::fs::create_dir_all(c.sessions_path()).unwrap();
+        let mut s = SessionStore::load(&c);
+        assert_eq!(s.pending_len(), 1, "归档失败的那一行必须进待写队列");
+
+        // 首拍 flush 仍然失败时，快照不能删（它是唯一的记录）
+        assert!(s.flush(&c).is_err());
+        assert!(c.session_state_path().exists(), "写不进去就别动快照");
+
+        // 盘恢复：补写成功，随后才清快照
+        std::fs::remove_dir_all(c.sessions_path()).unwrap();
+        s.flush(&c).unwrap();
+        let rows = util::read_rows(&c.sessions_path());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][6], "service_stop");
+        assert!(!c.session_state_path().exists(), "归档成功后才清快照");
+    }
+
+    /// 有线时长要用 04:00 那个点当右端点：03:55 插着线、04:00 拔掉，这 5 分钟
+    /// 属于前一天，但 04:00 的电量只归新一天。
+    #[test]
+    fn boundary_sample_still_ends_previous_wired_interval() {
+        let c = cfg("wired-boundary");
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
+        let next = day + ChronoDuration::days(1);
+        for (t, lv, wired) in [(at(next, 3, 55), 80, 1), (at(next, 4, 0), 75, 0)] {
+            util::append_line(
+                &c.history_path("2026-11-21"),
+                &format!(
+                    "{},{},{},{},online,10",
+                    util::rfc3339(t),
+                    util::unix(t),
+                    lv,
+                    wired
+                ),
+            )
+            .unwrap();
+        }
+
+        let store = SessionStore::load(&c);
+        let days = store.daily_until(&c, 2, at(next, 5, 0));
+        assert_eq!(days[0]["date"], "2026-11-20");
+        assert_eq!(
+            days[0]["wired_s"], 300,
+            "03:55→04:00 的有线时长归前一天"
+        );
+        assert_eq!(days[0]["level"]["last"], 80, "前一天的电量不含 04:00");
+        assert_eq!(days[1]["level"]["first"], 75, "04:00 的电量归新一天");
+        // 04:00 是无线采样，新一天从这一刻起没有有线区间
+        assert_eq!(days[1]["wired_s"], 0);
     }
 
     /// 审查 P2-09 第二轮：25 小时业务日的最后一小时曾经让桶循环原地打转。
