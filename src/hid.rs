@@ -20,7 +20,7 @@ use windows::Win32::Devices::HumanInterfaceDevice::{
     HidP_GetCaps, HIDD_ATTRIBUTES, HIDP_CAPS, PHIDP_PREPARSED_DATA, GUID_DEVINTERFACE_HID,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, HANDLE, WAIT_OBJECT_0,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_OVERLAPPED,
@@ -311,6 +311,10 @@ impl Device {
     }
 
     /// 底层交换：返回一帧应答（优先返回校验通过的），排障时可直接看原始字节。
+    ///
+    /// `deadline` 是**单轮**预算，从清队列那一刻开始计时：清队列、同步写、
+    /// 等待应答都算在里面。每次等待的时长还要再夹到剩余预算内——否则一次
+    /// `per_read` 长于预算的配置，实际耗时能超出一整个 `per_read`（审查 P2-12）。
     pub fn exchange(
         &mut self,
         retries: u32,
@@ -321,15 +325,20 @@ impl Device {
         let mut last: Option<Vec<u8>> = None;
 
         for _ in 0..retries.max(1) {
+            let round = Instant::now();
             self.drain();
 
             if let Err(e) = self.write_report(&request) {
                 return Err(e).context("写输出报告失败");
             }
 
-            let start = Instant::now();
-            while start.elapsed() < deadline {
-                match self.read_report(per_read) {
+            // 用 checked_sub 而不是 `elapsed() < deadline`：后者每次仍会把完整的
+            // per_read 交给一次等待，预算就成了摆设
+            while let Some(remain) = deadline.checked_sub(round.elapsed()) {
+                if remain.is_zero() {
+                    break;
+                }
+                match self.read_report(per_read.min(remain)) {
                     Ok(Some(buf)) => {
                         if atk::is_valid(&buf) {
                             return Ok(Exchange::Valid(buf));
@@ -384,15 +393,16 @@ impl Device {
                                 return Err(anyhow!("GetOverlappedResult: {e}"));
                             }
                         }
-                        WAIT_TIMEOUT => {
-                            // 撤销挂起的读，并等它真正结束，避免句柄带着未完成 I/O 被复用
+                        // 超时，以及任何非预期的等待结果（WAIT_FAILED 等）：
+                        // 都必须撤销挂起的读并**等它真正结束**再回收缓冲，
+                        // 否则 OVERLAPPED/缓冲区还挂在未完成的 I/O 上
+                        _ => {
                             let _ = CancelIoEx(self.read, Some(&ov));
                             let _ = WaitForSingleObject(self.event, INFINITE);
                             let mut dummy = 0u32;
                             let _ = GetOverlappedResult(self.read, &ov, &mut dummy, false);
                             return Ok(None);
                         }
-                        _ => return Ok(None),
                     }
                 }
                 Err(e) => return Err(anyhow!("ReadFile: {e}")),

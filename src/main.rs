@@ -34,7 +34,7 @@ use windows::Win32::System::Console::{
 use windows::Win32::System::Threading::CreateMutexW;
 
 use crate::app::App;
-use crate::config::{Config, WIRED_PID};
+use crate::config::Config;
 
 fn main() {
     setup_console();
@@ -90,13 +90,23 @@ fn cmd_serve(args: &[String]) -> Result<()> {
         return Ok(());
     }
 
+    // 先绑定端口：端口被占用时立即失败，而不是静默跑在后台。
+    // 顺序很关键——放在清理、预热与账本恢复之前，否则"启动失败"也会顺手
+    // 清理历史文件、归档会话（审查 P2-16）。
+    let server = bind_server(&cfg)?;
+
+    // 自启命令已改成不带 --data-dir（数据目录由 config.json 决定）。
+    // 迁移的判据是"摘掉覆盖参数后会用哪个目录"，不是"当前实例在用哪个目录"：
+    // 当前实例可能正是靠 --data-dir 指到别处的，两者不同就不能动这条命令。
+    let default_dir = Config::load(&[]).map(|c| c.data_dir).unwrap_or_else(|_| cfg.data_dir.clone());
+    if let Err(e) = autostart::migrate_if_stale(&default_dir) {
+        eprintln!("迁移自启命令失败：{e:#}");
+    }
+
     history::History::purge(&cfg);
 
     let app = Arc::new(App::new(cfg.clone()));
     app.warmup();
-
-    // 先绑定端口：端口被占用时立即失败，而不是静默跑在后台
-    let server = http::bind(&app)?;
 
     let ticker = Arc::clone(&app);
     // 节拍是动态的：读取失败后进入"快速探测"，确认离线或恢复后回到常规节拍
@@ -127,7 +137,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
             }
         })?;
 
-    let url = format!("http://{}:{}", cfg.bind, cfg.port);
+    let url = format!("http://{}", cfg.socket_addr());
     if cfg.tray {
         if let Err(e) = tray::run(url, notify) {
             eprintln!("托盘不可用（{e:#}），转为纯后台运行");
@@ -139,6 +149,30 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// 绑定监听端口。
+///
+/// 重启出来的子进程要多等一会儿：旧实例释放互斥量之后，进程真正退出之前
+/// 还可能握着一小段时间的监听套接字。子进程这时绑定会撞 `AddrInUse`，
+/// 一失败就退出等于把服务停了（审查 P2-16 第二轮）。
+/// 手动启动不重试——端口真被别的程序占着就该立刻报错。
+fn bind_server(cfg: &Config) -> Result<tiny_http::Server> {
+    let restarting = std::env::var_os("HIDREAD_RESTART").is_some();
+    let attempts = if restarting { 40 } else { 1 };
+    let mut last = None;
+    for i in 0..attempts {
+        match http::bind(cfg) {
+            Ok(server) => return Ok(server),
+            Err(e) => {
+                last = Some(e);
+                if i + 1 < attempts {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| anyhow::anyhow!("绑定监听端口失败")))
+}
+
 /// 主线程停住（没有托盘时）。
 fn park() {
     loop {
@@ -148,7 +182,7 @@ fn park() {
 
 fn cmd_once(args: &[String]) -> Result<()> {
     let cfg = Config::load(args)?;
-    let (iface, mut dev) = open_target(&cfg)?;
+    let (iface, mut dev) = app::open_device(&cfg)?;
     let started = std::time::Instant::now();
     let reply = dev.exchange(
         cfg.retries,
@@ -239,7 +273,8 @@ fn cmd_sessions(args: &[String]) -> Result<()> {
     let day = arg_value(args, "--day")
         .unwrap_or_else(|| Local::now().format("%Y-%m-%d").to_string());
 
-    let app = App::new(cfg);
+    // 只读构造：查询命令不得归档会话、不得删状态文件（审查 P1-01）
+    let app = App::new_readonly(cfg);
     let v = app.sessions_json(&day);
 
     println!(
@@ -265,7 +300,7 @@ fn cmd_cycles(args: &[String]) -> Result<()> {
     let limit = arg_value(args, "--limit")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(10);
-    let app = App::new(cfg);
+    let app = App::new_readonly(cfg);
     let v = app.cycles_json(limit);
 
     if let Some(cur) = v.get("current").filter(|c| !c.is_null()) {
@@ -335,7 +370,7 @@ fn cmd_daily(args: &[String]) -> Result<()> {
     let days = arg_value(args, "--days")
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(14);
-    let app = App::new(cfg);
+    let app = App::new_readonly(cfg);
     let v = app.daily_json(days);
 
     println!("日期        唤醒  在线    首次   末次   电量 首/末/低/高  有线");
@@ -383,8 +418,7 @@ fn cmd_history(args: &[String]) -> Result<()> {
 fn cmd_autostart(args: &[String]) -> Result<()> {
     match args.first().map(String::as_str).unwrap_or("status") {
         "install" | "on" => {
-            let cfg = Config::load(&[])?;
-            let cmd = autostart::install(&cfg.data_dir)?;
+            let cmd = autostart::install()?;
             println!("已写入开机自启（仅当前用户）：");
             println!("  {cmd}");
             println!("撤销：hidread autostart uninstall");
@@ -406,32 +440,6 @@ fn cmd_autostart(args: &[String]) -> Result<()> {
         other => bail!("未知动作 `{other}`，可用：install | uninstall | status"),
     }
     Ok(())
-}
-
-fn open_target(cfg: &Config) -> Result<(hid::HidIface, hid::Device)> {
-    let ifaces = hid::enumerate()?;
-    let mut cands: Vec<hid::HidIface> = ifaces
-        .into_iter()
-        .filter(|i| {
-            i.vid == cfg.vid
-                && cfg.pids.contains(&i.pid)
-                && i.usage_page == cfg.usage_page
-                && i.output_len >= atk::FRAME_LEN
-        })
-        .collect();
-
-    if cands.is_empty() {
-        bail!(
-            "没有找到电量接口（VID={:04X}, UsagePage=0x{:04X}），dongle/线缆插好了吗？",
-            cfg.vid,
-            cfg.usage_page
-        );
-    }
-
-    cands.sort_by_key(|i| if i.pid == WIRED_PID { 0 } else { 1 });
-    let iface = cands.remove(0);
-    let dev = hid::Device::open(&iface)?;
-    Ok((iface, dev))
 }
 
 fn arg_value(args: &[String], key: &str) -> Option<String> {
@@ -593,12 +601,23 @@ fn acquire_single_instance(wait_ms: u64) -> Result<bool> {
     }
 }
 
-/// 重启自身：释放互斥量 → 拉起新进程（带 `HIDREAD_RESTART`）→ 退出。
+/// 重启自身：拉起新进程（带 `HIDREAD_RESTART`）→ 释放互斥量 → 退出。
+///
+/// 顺序不能反：旧的互斥量要**保留到子进程成功创建之后**。先释放再 spawn 的话，
+/// 万一 spawn 失败（exe 被删/被拦），旧实例就失去了单实例保护，第二个实例能直接
+/// 启动并抢同一个 HID 设备（审查 P2-16）。子进程会因为 `HIDREAD_RESTART` 等
+/// 最多 4 秒，正好接住这里释放的那一刻。
 pub(crate) fn restart() -> Result<()> {
     // 从这一行起对外宣告"我在退场"，避免新请求落到将死的进程上
     SHUTTING_DOWN.store(true, Ordering::SeqCst);
     let exe = std::env::current_exe().context("定位 exe 失败")?;
     let args: Vec<String> = std::env::args().skip(1).collect();
+
+    let child = std::process::Command::new(&exe)
+        .args(&args)
+        .env("HIDREAD_RESTART", "1")
+        .spawn()
+        .with_context(|| format!("启动新实例失败：{}", exe.display()))?;
 
     let handle = SINGLETON.swap(0, Ordering::SeqCst);
     if handle != 0 {
@@ -606,14 +625,9 @@ pub(crate) fn restart() -> Result<()> {
             let _ = CloseHandle(HANDLE(handle as *mut core::ffi::c_void));
         }
     }
-    // 给系统一点时间销毁互斥量对象
+    drop(child);
+    // 给系统一点时间销毁互斥量对象，然后退出由子进程接管
     std::thread::sleep(Duration::from_millis(150));
-
-    std::process::Command::new(&exe)
-        .args(&args)
-        .env("HIDREAD_RESTART", "1")
-        .spawn()
-        .with_context(|| format!("启动新实例失败：{}", exe.display()))?;
 
     std::process::exit(0);
 }

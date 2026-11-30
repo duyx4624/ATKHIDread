@@ -9,6 +9,30 @@ pub const DEFAULT_VID: u16 = 0x373B;
 pub const WIRELESS_PID: u16 = 0x11D9;
 pub const WIRED_PID: u16 = 0x11E7;
 
+/// 各数值项的合法区间。
+///
+/// 读旧配置（`apply_json`，容错 clamp）、设置页提交（`check_raw`，拒绝非法输入）
+/// 与保存前校验（`validate`）必须共用这一份：以前 CLI/文件只卡下限、网页卡上限，
+/// 同一条配置从命令行能进、从网页进不去（审查 P2-13）。
+pub mod limits {
+    pub const PORT: (u64, u64) = (1, 65_535);
+    pub const TICK_S: (u64, u64) = (5, 3_600);
+    pub const SLEEP_S: (u64, u64) = (5, 3_600);
+    pub const OFFLINE_FAILS: (u64, u64) = (2, 10);
+    pub const HISTORY_INTERVAL_S: (u64, u64) = (10, 86_400);
+    pub const DATA_MAX_MB: (u64, u64) = (16, 10_240);
+    pub const CYCLE_FULL_LEVEL: (u64, u64) = (1, 100);
+    pub const CYCLE_DEBOUNCE_MIN: (u64, u64) = (0, 120);
+    pub const CYCLE_DEAD_HOURS: (u64, u64) = (1, 720);
+    pub const READ_TIMEOUT_MS: (u64, u64) = (10, 5_000);
+    pub const READ_DEADLINE_MS: (u64, u64) = (50, 10_000);
+    pub const RETRIES: (u64, u64) = (1, 10);
+}
+
+fn clamp_to(n: u64, (lo, hi): (u64, u64)) -> u64 {
+    n.clamp(lo, hi)
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub bind: String,
@@ -111,28 +135,28 @@ impl Config {
             }
         }
         if let Some(n) = v.get("tick_s").and_then(Value::as_u64) {
-            self.tick_s = n.max(5);
+            self.tick_s = clamp_to(n, limits::TICK_S);
         }
         if let Some(n) = v.get("sleep_s").and_then(Value::as_u64) {
-            self.sleep_s = n.clamp(5, 3600);
+            self.sleep_s = clamp_to(n, limits::SLEEP_S);
         }
         if let Some(n) = v.get("offline_after_fails").and_then(Value::as_u64) {
-            self.offline_after_fails = n.clamp(2, 10) as u32;
+            self.offline_after_fails = clamp_to(n, limits::OFFLINE_FAILS) as u32;
         }
         if let Some(n) = v.get("history_interval_s").and_then(Value::as_u64) {
-            self.history_interval_s = n.max(10);
+            self.history_interval_s = clamp_to(n, limits::HISTORY_INTERVAL_S);
         }
         if let Some(n) = v.get("data_max_mb").and_then(Value::as_u64) {
-            self.data_max_mb = n.clamp(16, 10240);
+            self.data_max_mb = clamp_to(n, limits::DATA_MAX_MB);
         }
         if let Some(n) = v.get("cycle_full_level").and_then(Value::as_u64) {
-            self.cycle_full_level = n.min(100) as u8;
+            self.cycle_full_level = clamp_to(n, limits::CYCLE_FULL_LEVEL) as u8;
         }
         if let Some(n) = v.get("cycle_debounce_min").and_then(Value::as_u64) {
-            self.cycle_debounce_min = n.min(120);
+            self.cycle_debounce_min = clamp_to(n, limits::CYCLE_DEBOUNCE_MIN);
         }
         if let Some(n) = v.get("cycle_dead_hours").and_then(Value::as_u64) {
-            self.cycle_dead_hours = n.max(1);
+            self.cycle_dead_hours = clamp_to(n, limits::CYCLE_DEAD_HOURS);
         }
         if let Some(s) = v.get("vid").and_then(Value::as_str) {
             if let Some(n) = parse_hex_u16(s) {
@@ -164,13 +188,13 @@ impl Config {
             }
         }
         if let Some(n) = v.get("read_timeout_ms").and_then(Value::as_u64) {
-            self.read_timeout_ms = n.max(10);
+            self.read_timeout_ms = clamp_to(n, limits::READ_TIMEOUT_MS);
         }
         if let Some(n) = v.get("read_deadline_ms").and_then(Value::as_u64) {
-            self.read_deadline_ms = n.max(50);
+            self.read_deadline_ms = clamp_to(n, limits::READ_DEADLINE_MS);
         }
         if let Some(n) = v.get("retries").and_then(Value::as_u64) {
-            self.retries = n.clamp(1, 10) as u32;
+            self.retries = clamp_to(n, limits::RETRIES) as u32;
         }
         if let Some(s) = v.get("data_dir").and_then(Value::as_str) {
             self.data_dir = PathBuf::from(s);
@@ -219,10 +243,13 @@ impl Config {
             };
 
             match key {
-                "--port" => self.port = take(val)?.parse().context("--port 需要数字")?,
+                "--port" => {
+                    let n = take(val)?.parse::<u64>().context("--port 需要数字")?;
+                    self.port = clamp_to(n, limits::PORT) as u16;
+                }
                 "--bind" => self.bind = take(val)?,
-                "--tick" => self.tick_s = take(val)?.parse::<u64>()?.max(5),
-                "--sleep" => self.sleep_s = take(val)?.parse::<u64>()?.clamp(5, 3600),
+                "--tick" => self.tick_s = clamp_to(take(val)?.parse::<u64>()?, limits::TICK_S),
+                "--sleep" => self.sleep_s = clamp_to(take(val)?.parse::<u64>()?, limits::SLEEP_S),
                 "--data-dir" => {
                     // 命令行显式指定的路径按当前工作目录解释（和大多数 CLI 一致）
                     let raw = take(val)?;
@@ -249,7 +276,8 @@ impl Config {
                     self.pids = list;
                 }
                 "--interval" => {
-                    self.history_interval_s = take(val)?.parse::<u64>()?.max(10)
+                    self.history_interval_s =
+                        clamp_to(take(val)?.parse::<u64>()?, limits::HISTORY_INTERVAL_S)
                 }
                 // 子命令自己的参数，配置层不消费（但也不能当成未知参数报错）
                 "--day" | "--days" | "--limit" => {}
@@ -282,71 +310,80 @@ impl Config {
     /// 必须在 `apply_json` 之前调用：`apply_json` 对配置文件是防御性 clamp，
     /// 但用于用户输入时会静默改写（`tick_s=1` 变 5、`port=70000` 截成 4464），
     /// 那等于骗用户"保存成功了"。
+    ///
+    /// 关键点是**按类型判**而不是 `as_u64`：负数、小数、字符串在 `as_u64` 下都变成
+    /// `None`，旧实现于是把它们当成"没传"，静默保留旧值（审查 P2-13）。
     pub fn check_raw(v: &Value) -> Result<()> {
-        let num = |key: &str| v.get(key).and_then(Value::as_u64);
+        let Some(obj) = v.as_object() else {
+            anyhow::bail!("请求体必须是 JSON 对象");
+        };
 
-        if let Some(n) = num("port") {
-            if n == 0 || n > 65535 {
-                anyhow::bail!("端口应在 1–65535 之间");
-            }
-        }
-        if let Some(n) = num("tick_s") {
-            if !(5..=3600).contains(&n) {
-                anyhow::bail!("采样节拍应在 5–3600 秒之间");
-            }
-        }
-        if let Some(n) = num("sleep_s") {
-            if !(5..=3600).contains(&n) {
-                anyhow::bail!("休眠档位应在 5–3600 秒之间");
-            }
-        }
-        if let Some(n) = num("offline_after_fails") {
-            if !(2..=10).contains(&n) {
-                anyhow::bail!("判定离线所需失败次数应在 2–10 之间");
-            }
-        }
-        if let Some(n) = num("history_interval_s") {
-            if !(10..=86_400).contains(&n) {
-                anyhow::bail!("历史基线间隔应在 10–86400 秒之间");
-            }
-        }
-        if let Some(n) = num("data_max_mb") {
-            if !(16..=10240).contains(&n) {
-                anyhow::bail!("数据上限应在 16–10240 MB 之间");
-            }
-        }
-        if let Some(n) = num("cycle_full_level") {
-            if !(1..=100).contains(&n) {
-                anyhow::bail!("满充判定电量应在 1–100 之间");
-            }
-        }
-        if let Some(n) = num("cycle_debounce_min") {
-            if n > 120 {
-                anyhow::bail!("插拔防抖不应超过 120 分钟");
-            }
-        }
-        if let Some(n) = num("cycle_dead_hours") {
-            if !(1..=720).contains(&n) {
-                anyhow::bail!("失联判定时长应在 1–720 小时之间");
-            }
-        }
-        if let Some(n) = num("read_timeout_ms") {
-            if !(10..=5000).contains(&n) {
-                anyhow::bail!("单次读超时应在 10–5000 ms 之间");
-            }
-        }
-        if let Some(n) = num("read_deadline_ms") {
-            if !(50..=10_000).contains(&n) {
-                anyhow::bail!("单轮预算应在 50–10000 ms 之间");
-            }
-        }
-        if let Some(n) = num("retries") {
-            if !(1..=10).contains(&n) {
-                anyhow::bail!("重试次数应在 1–10 之间");
-            }
+        for (key, label, range) in [
+            ("port", "端口", limits::PORT),
+            ("tick_s", "采样节拍（秒）", limits::TICK_S),
+            ("sleep_s", "休眠档位（秒）", limits::SLEEP_S),
+            (
+                "offline_after_fails",
+                "判离线失败次数",
+                limits::OFFLINE_FAILS,
+            ),
+            (
+                "history_interval_s",
+                "历史基线间隔（秒）",
+                limits::HISTORY_INTERVAL_S,
+            ),
+            ("data_max_mb", "数据上限（MB）", limits::DATA_MAX_MB),
+            (
+                "cycle_full_level",
+                "满充判定电量",
+                limits::CYCLE_FULL_LEVEL,
+            ),
+            (
+                "cycle_debounce_min",
+                "插拔防抖（分钟）",
+                limits::CYCLE_DEBOUNCE_MIN,
+            ),
+            (
+                "cycle_dead_hours",
+                "失联判定时长（小时）",
+                limits::CYCLE_DEAD_HOURS,
+            ),
+            (
+                "read_timeout_ms",
+                "单次读超时（毫秒）",
+                limits::READ_TIMEOUT_MS,
+            ),
+            (
+                "read_deadline_ms",
+                "单轮预算（毫秒）",
+                limits::READ_DEADLINE_MS,
+            ),
+            ("retries", "重试次数", limits::RETRIES),
+        ] {
+            num_range(obj.get(key), key, label, range)?;
         }
 
-        if let Some(arr) = v.get("pids") {
+        for key in ["bind", "vid", "usage_page", "data_dir"] {
+            if let Some(x) = obj.get(key) {
+                if !x.is_string() {
+                    anyhow::bail!("{key} 必须是字符串");
+                }
+            }
+        }
+        if let Some(x) = obj.get("log_file") {
+            if !x.is_null() && !x.is_string() {
+                anyhow::bail!("log_file 必须是字符串或 null");
+            }
+        }
+        for key in ["tray", "autostart"] {
+            if let Some(x) = obj.get(key) {
+                if !x.is_boolean() {
+                    anyhow::bail!("{key} 必须是布尔值");
+                }
+            }
+        }
+
+        if let Some(arr) = obj.get("pids") {
             let Some(list) = arr.as_array() else {
                 anyhow::bail!("PID 列表必须是数组");
             };
@@ -366,7 +403,7 @@ impl Config {
         }
 
         for key in ["vid", "usage_page"] {
-            if let Some(s) = v.get(key).and_then(Value::as_str) {
+            if let Some(s) = obj.get(key).and_then(Value::as_str) {
                 if parse_hex_u16(s).is_none() {
                     anyhow::bail!("{key} 必须是十六进制，例如 373B");
                 }
@@ -438,41 +475,75 @@ impl Config {
     }
 
     /// 保存到 exe 同目录的 `config.json`（读取时也是优先这个位置）。
+    ///
+    /// 先写 `.tmp` 再替换：直接 `fs::write` 覆盖时，写到一半崩溃/断电会留下
+    /// 半个 JSON，下次启动整份配置都不生效（审查 P2-08）。
     pub fn save(&self) -> Result<std::path::PathBuf> {
         let path = config_path().context("无法定位 exe 所在目录")?;
-        std::fs::write(&path, serde_json::to_vec_pretty(&self.to_json())?)
-            .with_context(|| format!("写入 {} 失败", path.display()))?;
+        let tmp = path.with_extension("json.tmp");
+        let body = serde_json::to_vec_pretty(&self.to_json())?;
+        std::fs::write(&tmp, body).with_context(|| format!("写入 {} 失败", tmp.display()))?;
+        if let Err(e) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("替换 {} 失败", path.display()));
+        }
         Ok(path)
     }
 
-    /// 校验设置页提交的值；`current_port` 用于判断端口是否真的变了。
+    /// 保存前校验（作用于已经 apply 过的配置）。
+    ///
+    /// 区间与 `check_raw` 共用 `limits`：两套范围曾经不一致（网页限 3600 秒、
+    /// CLI 不限上限），同一条配置从命令行能进、从网页进不去（审查 P2-13）。
     pub fn validate(&self, current_port: u16) -> Result<()> {
-        if self.tick_s < 5 || self.tick_s > 3600 {
-            anyhow::bail!("采样节拍应在 5–3600 秒之间");
-        }
-        if !(2..=10).contains(&self.offline_after_fails) {
-            anyhow::bail!("判定离线所需失败次数应在 2–10 之间");
-        }
-        if self.history_interval_s < 10 || self.history_interval_s > 86_400 {
-            anyhow::bail!("历史基线间隔应在 10–86400 秒之间");
-        }
-        if !(16..=10240).contains(&self.data_max_mb) {
-            anyhow::bail!("数据上限应在 16–10240 MB 之间");
-        }
-        if self.cycle_full_level == 0 || self.cycle_full_level > 100 {
-            anyhow::bail!("满电出发阈值应在 1–100 之间");
-        }
-        if self.cycle_debounce_min > 120 {
-            anyhow::bail!("插拔防抖不应超过 120 分钟");
-        }
-        if !(1..=720).contains(&self.cycle_dead_hours) {
-            anyhow::bail!("失联判定时长应在 1–720 小时之间");
-        }
+        let check = |n: u64, label: &str, (lo, hi): (u64, u64)| -> Result<()> {
+            if n < lo || n > hi {
+                anyhow::bail!("{label}应在 {lo}–{hi} 之间（收到 {n}）");
+            }
+            Ok(())
+        };
+        check(self.port as u64, "端口", limits::PORT)?;
+        check(self.tick_s, "采样节拍（秒）", limits::TICK_S)?;
+        check(self.sleep_s, "休眠档位（秒）", limits::SLEEP_S)?;
+        check(
+            self.offline_after_fails as u64,
+            "判离线失败次数",
+            limits::OFFLINE_FAILS,
+        )?;
+        check(
+            self.history_interval_s,
+            "历史基线间隔（秒）",
+            limits::HISTORY_INTERVAL_S,
+        )?;
+        check(self.data_max_mb, "数据上限（MB）", limits::DATA_MAX_MB)?;
+        check(
+            self.cycle_full_level as u64,
+            "满电出发阈值",
+            limits::CYCLE_FULL_LEVEL,
+        )?;
+        check(
+            self.cycle_debounce_min,
+            "插拔防抖（分钟）",
+            limits::CYCLE_DEBOUNCE_MIN,
+        )?;
+        check(
+            self.cycle_dead_hours,
+            "失联判定时长（小时）",
+            limits::CYCLE_DEAD_HOURS,
+        )?;
+        check(
+            self.read_timeout_ms,
+            "单次读超时（毫秒）",
+            limits::READ_TIMEOUT_MS,
+        )?;
+        check(
+            self.read_deadline_ms,
+            "单轮预算（毫秒）",
+            limits::READ_DEADLINE_MS,
+        )?;
+        check(self.retries as u64, "重试次数", limits::RETRIES)?;
+
         if self.bind.trim_matches(|c| c == '[' || c == ']').parse::<std::net::IpAddr>().is_err() {
             anyhow::bail!("监听地址不是合法的 IP（例如 127.0.0.1）");
-        }
-        if self.port == 0 {
-            anyhow::bail!("端口不能为 0");
         }
         if self.port != current_port {
             // 只有端口真的变了才试绑，避免把当前监听中的端口当成占用
@@ -485,11 +556,32 @@ impl Config {
         if self.pids.is_empty() {
             anyhow::bail!("至少需要一个 PID");
         }
-        if !(1..=10).contains(&self.retries) {
-            anyhow::bail!("重试次数应在 1–10 之间");
-        }
         Ok(())
     }
+}
+
+/// 取一个数值字段：缺省或显式 null 视为"没传"，类型不对直接报错。
+///
+/// 这是 `check_raw` 与 `as_u64` 的分水岭：`-1`、`1.5`、`"60"` 在 `as_u64` 下
+/// 都是 `None`，旧实现把它们当成"没传"而静默放过（审查 P2-13）。
+fn num_field(v: Option<&Value>, key: &str) -> Result<Option<u64>> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => match n.as_u64() {
+            Some(x) => Ok(Some(x)),
+            None => anyhow::bail!("{key} 必须是非负整数（收到 {n}）"),
+        },
+        Some(other) => anyhow::bail!("{key} 必须是数字（收到 {other}）"),
+    }
+}
+
+fn num_range(v: Option<&Value>, key: &str, label: &str, (lo, hi): (u64, u64)) -> Result<()> {
+    if let Some(n) = num_field(v, key)? {
+        if n < lo || n > hi {
+            anyhow::bail!("{label}应在 {lo}–{hi} 之间（收到 {n}）");
+        }
+    }
+    Ok(())
 }
 
 /// `config.json` 的首选位置（exe 同目录）。

@@ -47,6 +47,17 @@ pub fn hours_text(secs: i64) -> String {
     }
 }
 
+/// 读一个 JSON 文件，容忍 UTF-8 BOM。
+///
+/// Windows PowerShell 5.1 的 `Set-Content -Encoding UTF8` 会写 BOM，
+/// 而 `serde_json::from_str` 遇到 BOM 直接报错——旧实现于是把整份状态快照
+/// 静默忽略，进行中的周期/会话凭空消失（审查 P1-05）。
+pub fn read_json_file(path: &Path) -> Option<serde_json::Value> {
+    let text = fs::read_to_string(path).ok()?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    serde_json::from_str::<serde_json::Value>(text).ok()
+}
+
 /// 追加一行到 CSV，顺带确保父目录存在。
 pub fn append_line(path: &Path, line: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
@@ -84,6 +95,25 @@ pub fn write_json_atomic(path: &Path, value: &serde_json::Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_json_file_tolerates_bom() {
+        let dir = std::env::temp_dir().join(format!("hidread-util-bom-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // PowerShell 5.1 的 Set-Content -Encoding UTF8 就是这么写的
+        let p = dir.join("state.json");
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(br#"{"id":7,"start_unix":100}"#);
+        std::fs::write(&p, bytes).unwrap();
+
+        let v = read_json_file(&p).expect("带 BOM 的 JSON 不应被整份忽略");
+        assert_eq!(v["id"], 7);
+        assert!(read_json_file(&dir.join("missing.json")).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn write_json_atomic_replaces_existing() {
