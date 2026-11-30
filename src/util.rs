@@ -75,11 +75,34 @@ pub fn write_json_atomic(path: &Path, value: &serde_json::Value) -> Result<()> {
     }
     let tmp = path.with_extension("json.tmp");
     fs::write(&tmp, serde_json::to_vec_pretty(value)?)?;
-    // Windows 上 rename 到已存在的文件会失败，先删再改名。
-    // （等价于 MoveFileExW 的 MOVEFILE_REPLACE_EXISTING）
-    if path.exists() {
-        let _ = fs::remove_file(path);
-    }
+    // Rust 的 fs::rename 在 Windows 上走 MoveFileExW(MOVEFILE_REPLACE_EXISTING)，
+    // 可以直接覆盖已存在的文件；先删旧文件只会在替换前制造一个"文件不存在"的窗口。
     fs::rename(&tmp, path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_json_atomic_replaces_existing() {
+        let dir = std::env::temp_dir().join(format!("hidread-util-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("state.json");
+
+        write_json_atomic(&p, &serde_json::json!({"n": 1})).unwrap();
+        write_json_atomic(&p, &serde_json::json!({"n": 2})).unwrap();
+
+        let text = std::fs::read_to_string(&p).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["n"], 2, "后写的快照应覆盖旧文件");
+        assert!(
+            !p.with_extension("json.tmp").exists(),
+            "临时文件不应残留"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

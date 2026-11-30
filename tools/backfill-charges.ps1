@@ -23,7 +23,8 @@
     - 段长 < cycle_debounce_min 的丢弃，与实时逻辑一致
     - 起点电量取插线前最后一次无线读数（插线瞬间读数会因端电压虚高）；没有就留空
     - 终点电量取拔线后第一拍无线读数
-    - online_s = 段内相邻采样间隔中 ≤ 2×history_interval_s 的部分之和
+    - online_s 优先按 sessions.csv 的会话区间裁剪求和（与实时口径同源）；没有会话文件时
+      才退回 history 的采样间隔（≤ 2×history_interval_s）
     - quality=backfill、note=history：列表里能一眼认出，也可以按行撤销
     - 起点与已有充电行相差 ≤ 60s 视为已回填，跳过（可重复跑）
 #>
@@ -156,6 +157,20 @@ foreach ($line in [IO.File]::ReadAllLines($cyclesPath, [Text.Encoding]::UTF8)) {
 }
 $existingChargeStarts = @($existing | Where-Object { $_.Kind -eq 'charge' } | ForEach-Object { $_.Start })
 
+# ---------- 读会话台账（online_s 的首选来源） ----------
+$sessions = New-Object System.Collections.Generic.List[object]
+$sessionsPath = Join-Path $dir 'sessions.csv'
+if (Test-Path $sessionsPath) {
+    foreach ($line in [IO.File]::ReadAllLines($sessionsPath, [Text.Encoding]::UTF8)) {
+        if (-not $line.Trim()) { continue }
+        $c = $line -split ','
+        if ($c.Count -lt 5 -or $c[0] -eq 'session_id') { continue }
+        if ($c[2] -match '^\d+$' -and $c[4] -match '^\d+$') {
+            $sessions.Add([pscustomobject]@{ Start = [long]$c[2]; End = [long]$c[4] })
+        }
+    }
+}
+
 # ---------- 生成待补的充电行 ----------
 $newRows = New-Object System.Collections.Generic.List[object]
 $skipped = 0
@@ -170,10 +185,21 @@ foreach ($seg in $segments) {
     }
     if ($dup) { $skipped++; continue }
 
-    $online = 0
-    for ($i = 1; $i -lt $seg.Points.Count; $i++) {
-        $g = $seg.Points[$i] - $seg.Points[$i - 1]
-        if ($g -gt 0 -and $g -le 2 * $historyInterval) { $online += $g }
+    if ($sessions.Count -gt 0) {
+        # 会话区间裁剪到段内：服务停跑的空档不算在线，和实时 online_s 一致
+        $online = 0
+        foreach ($s in $sessions) {
+            $x = [Math]::Max($s.Start, $seg.Start)
+            $y = [Math]::Min($s.End, $seg.End)
+            if ($y -gt $x) { $online += ($y - $x) }
+        }
+    } else {
+        # 没有 sessions.csv 的旧数据目录才退回 history 采样间隔
+        $online = 0
+        for ($i = 1; $i -lt $seg.Points.Count; $i++) {
+            $g = $seg.Points[$i] - $seg.Points[$i - 1]
+            if ($g -gt 0 -and $g -le 2 * $historyInterval) { $online += $g }
+        }
     }
     $sl = ''
     if ($null -ne $seg.StartLevel) { $sl = [string]$seg.StartLevel }

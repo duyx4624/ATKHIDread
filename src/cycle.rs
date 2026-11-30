@@ -67,6 +67,13 @@ struct PendingEnd {
     level: u8,
 }
 
+/// 进行中周期的落盘间隔（秒）。
+///
+/// `online_s` / `offline_s` / `last_seen` 只在内存里累加；如果只在插拔跳变时
+/// 落盘，任何一次重启（换 exe、重启电脑）都会把上次跳变之后的在线时长清零。
+/// 每 5 分钟写一次几十字节的状态，换来"重启最多丢 5 分钟"。
+const PERSIST_EVERY_S: i64 = 300;
+
 #[derive(Clone)]
 pub struct CycleStore {
     /// 进行中的放电周期（插线后防抖窗口内仍在，等确认）
@@ -82,6 +89,8 @@ pub struct CycleStore {
     last_online: Option<DateTime<Local>>,
     offline_since: Option<DateTime<Local>>,
     next_id: u64,
+    /// 上次把进行中周期落盘的时刻；None 表示本进程还没落过
+    last_persist: Option<DateTime<Local>>,
 }
 
 impl CycleStore {
@@ -96,6 +105,7 @@ impl CycleStore {
             offline_since: None,
             // 状态文件可能丢（手工删除/异常退出），用 CSV 里的最大 id 兜底，避免重号
             next_id: Self::next_id_from_csv(cfg),
+            last_persist: None,
         };
 
         let Ok(text) = std::fs::read_to_string(cfg.cycle_state_path()) else {
@@ -400,6 +410,18 @@ impl CycleStore {
         // last_wired 决定重启后第一次采样走哪个分支，跳变时必须落盘
         if prev != Some(wired) {
             self.persist(cfg)?;
+            self.last_persist = Some(at);
+        }
+
+        // 进行中的周期定期落盘：online_s / offline_s / last_seen 只在内存里变，
+        // 只在跳变时写盘的话，重启会把上次跳变之后的在线时长清零
+        let due = self
+            .last_persist
+            .map(|t| (at - t).num_seconds() >= PERSIST_EVERY_S)
+            .unwrap_or(true);
+        if due && (self.current.is_some() || self.charge.is_some()) {
+            self.persist(cfg)?;
+            self.last_persist = Some(at);
         }
 
         Ok(())
@@ -1054,6 +1076,32 @@ mod tests {
         assert!(
             rows(&c, "discharge").is_empty(),
             "进行中周期不应提前落盘"
+        );
+    }
+
+    #[test]
+    fn online_time_survives_restart_between_transitions() {
+        let c = cfg("persist-online");
+        let mut s = CycleStore::load(&c);
+        s.on_sample(&c, t(10, 0), 100, true).unwrap();
+        s.on_sample(&c, t(10, 0), 100, false).unwrap(); // 开周期
+
+        // 连续 30s 采样跨过 5 分钟落盘点：内存 390s，盘上 300s
+        for i in 1..=13 {
+            s.on_sample(&c, t(10, 0) + ChronoDuration::seconds(30 * i), 99, false)
+                .unwrap();
+        }
+        assert_eq!(
+            s.current_json(t(10, 7), Some(99))["online_s"],
+            390,
+            "内存里应持续累加"
+        );
+
+        let s2 = CycleStore::load(&c);
+        assert_eq!(
+            s2.current_json(t(10, 7), Some(99))["online_s"],
+            300,
+            "重启后至少要保住最后一次落盘的在线时长，不能归零"
         );
     }
 

@@ -388,7 +388,7 @@ if now - last_tick > 3 * tick_s:
 | `estimated` | 服务启动时已在充电，起点未观测 |
 | `unknown_end` | 长期失联，结束时间不可知 |
 | `charging` | 进行中（只在状态文件与接口里出现，不落 CSV） |
-| `backfill` | 从 `history-*.csv` 的 wired 段回填（`tools/backfill-charges.ps1`）：边界是采样近似，起点电量可能留空 |
+| `backfill` | 从 history 的 wired 段回填（`tools/backfill-charges.ps1`）：边界是采样近似，起点电量可能留空；`online_s` 取自 `sessions.csv` 的会话区间 |
 
 平均/最佳/最差只对放电周期的 `charged` 计算，且**只取最近 20 个周期**——锂电池容量会衰减，把半年前的数据混进均值没有意义。充电周期不参与续航统计：它的长短取决于你什么时候拔线，与电池无关。
 
@@ -400,6 +400,8 @@ if now - last_tick > 3 * tick_s:
 | `online_s`（在线） | 只累计相邻两次成功采样、且间隔 ≤ 两拍的时长；**显示时按小时**（`50h51m`），不换算成天 | "这轮到底用了多久"——排除睡觉、关机、收纳 |
 
 两者差值就是休息时间。卡片主数值显示墙钟，副标题显示在线，一眼能看出"10 天里有 52 小时在真用"。
+
+`online_s` / `offline_s` / `last_seen` 在内存里累加，**每 5 分钟随 `cycle-state.json` 落盘一次**（插拔跳变时也写）。只在跳变时写，会让任何一次重启把上次跳变之后的在线时长清零——0.2.11 修复。
 
 `offline_s` 单独记录设备失联的累计秒数，供排障参考，不从墙钟里扣除。
 
@@ -416,7 +418,7 @@ if now - last_tick > 3 * tick_s:
 | 文件 | 内容 |
 |---|---|
 | `data/cycles.csv` | `cycle_id, start_at, start_unix, start_level, end_at, end_unix, end_level, duration_s, offline_s, charge_min, quality, note, online_s, kind`；`end_level` 不可知时留空，`online_s` 是第 13 列、`kind` 是第 14 列（旧数据没有这两列，按 0 与 `discharge` 读）；`kind` = `discharge` / `charge`，`charge_min` 只对放电周期有意义 |
-| `data/cycle-state.json` | 进行中的放电周期、充电周期与 `pending_end`，外加 `last_wired`（重启后第一次采样要据此走对跳变分支）（每 tick 原子替换；Windows 上须用 `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`，`std::fs::rename` 在目标已存在时会失败） |
+| `data/cycle-state.json` | 进行中的放电周期、充电周期与 `pending_end`，外加 `last_wired`（重启后第一次采样要据此走对跳变分支）；跳变时与每 5 分钟各原子替换一次（`fs::rename` 在 Windows 上走 `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`，直接覆盖，不先删旧文件） |
 
 **已知限制（写进实现注释，不要美化）**
 

@@ -65,7 +65,7 @@ cargo build --release           # 约 11 秒，链接阶段可能再等 1 分钟
 
 ## 数据格式
 
-- `sessions.csv`：每次会话一行，`session_id,start_at,start_unix,end_at,end_unix,duration_s,end_reason`。
+- `sessions.csv`：每次会话一行，`session_id,start_at,start_unix,end_at,end_unix,duration_s,end_reason`。它也是"在线时长"的磁盘台账：`cycle-state.json` 被重置或丢失时，可用窗口内的会话时长之和估算（与 `online_s` 的 tick 级统计同源，误差在秒级）。
 - `history-YYYY-MM-DD.csv`：按天采样点，`ts,ts_unix,level,wired,link,read_ms`；只在电量/插拔变化或基线间隔时写。
 - `cycles.csv`：周期记录，第 14 列 `kind` 区分放电（拔线 → 下次插线）与充电（插线 → 下次拔线）；插拔防抖见 `cycle_debounce_min`，旧行没有 `kind` 按放电读。
 - `events-YYYY-MM-DD.csv`：状态跳变（online/offline/restart）。
@@ -73,7 +73,7 @@ cargo build --release           # 约 11 秒，链接阶段可能再等 1 分钟
 
 `history_interval_s` 决定稳态写盘密度，`data_max_mb` 控制目录总量（超限从最旧按天文件删，最近 7 天硬保留）。
 
-旧数据补充电周期 / 重排 id：`pwsh tools/backfill-charges.ps1 -DryRun`（读 `history-*.csv` 的 wired 段补 `quality=backfill`、`note=history`；写入时按开始时间重排并连续编号，**需先退出 hidread**——它会同步改 `cycle-state.json` 里进行中周期的 id）。
+旧数据补充电周期 / 重排 id：`pwsh tools/backfill-charges.ps1 -DryRun`（读 `history-*.csv` 的 wired 段补 `quality=backfill`、`note=history`；`online_s` 优先按 `sessions.csv` 的会话区间裁剪求和，没有会话文件才退回 history 采样间隔；写入时按开始时间重排并连续编号，**需先退出 hidread**——它会同步改 `cycle-state.json` 里进行中周期的 id）。
 
 ## 代码规范
 
