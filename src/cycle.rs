@@ -98,6 +98,12 @@ pub struct CycleStore {
     next_id: u64,
     /// 上次把进行中周期落盘的时刻；None 表示本进程还没落过
     last_persist: Option<DateTime<Local>>,
+    /// 已经发生、但还没归属到任何周期的在线秒数。
+    ///
+    /// 拔线归档失败时，新周期还没开出来，这段时间先攒着；等新周期开出
+    /// （`finish_unplug`）再一次性补给它。不能因为归档失败就把设备应答
+    /// 当成"没在线"。
+    pending_credit_s: i64,
     /// 内存状态已经推进、但还没成功写进快照。写失败时下一拍重试，
     /// 避免状态文件停在旧值上（重启后会把已处理的跳变再处理一遍）。
     dirty: bool,
@@ -129,6 +135,7 @@ impl CycleStore {
             offline_since: None,
             next_id,
             last_persist: None,
+            pending_credit_s: 0,
             dirty: false,
             pending_charge_min: None,
             pending_edge: None,
@@ -346,9 +353,11 @@ impl CycleStore {
         level: u8,
         wired: bool,
     ) -> Result<()> {
+        // last_online 是"上次设备应答"，不是"时长计到哪"。归档失败不代表设备
+        // 失联，二者必须分开记：前者决定这一拍的间隔有多长，后者由
+        // `pending_credit_s` 负责，等新周期开出来再补。
         let prev_seen = self.last_online;
-        // last_online 先不推进：它表示"时长已经计到哪一刻"。归档失败时不推进，
-        // 下一拍从这里接着算，既不重复累计，也不会漏掉中间那段。
+        self.last_online = Some(at);
 
         // 只认无线模式下的读数：插线瞬间设备切到有线，端电压把读数抬高
         // （实测 10% → 40%），拿它当放电终点或充电起点会多出一截假电量
@@ -395,22 +404,23 @@ impl CycleStore {
             (Some(e), None) => Some(e.at.min(at)),
             (None, _) => None,
         };
+        // 边沿之前那段归旧周期（没有边沿时就是整段）
         if let Some(p) = prev_seen {
-            let upto = split.unwrap_or(at);
-            self.credit_online(p, upto, cap);
-            // 这段已经落到旧周期上，失败重试也从这里继续
-            self.last_online = Some(upto);
+            self.credit_online(p, split.unwrap_or(at), cap);
         }
 
         // ④ 按发生顺序补完遗留边沿：先收尾那段放电，再收尾充电、开出新放电。
         //    任何一步失败都原样留着，本拍不再推进状态。
-        self.settle_pending(cfg, at, grace_s)?;
+        let settled = self.settle_pending(cfg, at, grace_s);
 
-        if let Some(t) = split {
-            self.credit_online(t, at, cap);
+        // 边沿之后的这段：新周期已经开出来就直接记，还没开出来就先攒着
+        if let (Some(_), Some(from)) = (prev_seen, split) {
+            match &settled {
+                Ok(()) => self.credit_online(from, at, cap),
+                Err(_) => self.accrue_online(from, at, cap),
+            }
         }
-        // 到这里本拍的时长已经全部计入（或本拍不需要计）
-        self.last_online = Some(at);
+        settled?;
 
         if let Some(t) = self.offline_since.take() {
             if let Some(c) = self.active_mut() {
@@ -447,6 +457,9 @@ impl CycleStore {
                 let charge_min = self.close_charge(cfg, at, Some(level), "", "unplugged")?;
                 if self.current.is_none() {
                     self.open(cfg, at, level, quality_for(cfg, level), charge_min)?;
+                } else {
+                    // 没有新开放电周期承接这段时长，别留给后面某次拔线
+                    self.pending_charge_min = None;
                 }
             } else if self.current.is_none() {
                 self.open(cfg, at, level, "estimated", 0)?;
@@ -485,13 +498,15 @@ impl CycleStore {
             self.offline_since = Some(at);
         }
 
-        // 插线后设备就休眠了：最后一次采样已经是插线，按插线时刻正常收尾
-        if let Some(p) = self.pending_end.clone() {
-            if (at - p.at).num_seconds() >= cfg.cycle_debounce_min as i64 * 60 {
-                self.close(cfg, p.at, Some(p.level), "", "plugged_in")?;
-                self.pending_end = None;
-                return Ok(());
-            }
+        // 已经观测到的边沿优先补写：它带着确切的时间与电量，比"失联、电量未知"
+        // 精确得多。不先补的话，一次写盘失败加设备不再应答，就会把
+        // "某点拔线于 93%" 记成 "no_reply、结束电量空"。
+        let grace_s = cfg.cycle_debounce_min as i64 * 60;
+        self.settle_pending(cfg, at, grace_s)?;
+
+        // 防抖窗口还没过：保持挂起，等能确认再收尾
+        if self.pending_end.is_some() {
+            return Ok(());
         }
 
         let dead_s = cfg.cycle_dead_hours as i64 * 3600;
@@ -503,8 +518,12 @@ impl CycleStore {
         }
 
         if self.charge.is_some() {
-            // 插着线却长时间没应答：多半是被收起来/关机了，结束时间只能取最后应答
-            self.close_charge(cfg, last, None, "unknown_end", "no_reply")?;
+            // 插着线却长时间没应答：多半是被收起来/关机了，结束时间只能取最后应答。
+            // 这里没有"紧随其后的放电周期"，分钟数必须清掉，否则会被后面某次
+            // 拔线当成自己的充电时长带走。
+            let res = self.close_charge(cfg, last, None, "unknown_end", "no_reply");
+            self.pending_charge_min = None;
+            res?;
         } else if self.current.is_some() {
             self.close(cfg, last, None, "unknown_end", "no_reply")?;
         }
@@ -526,6 +545,16 @@ impl CycleStore {
             charge_min: 0,
         });
         self.next_id += 1;
+    }
+
+    /// 先攒下 [from, to) 这段在线时间，等新周期开出来再归属。
+    ///
+    /// 与 `credit_online` 同样的上限：超过两拍的间隔意味着中间休眠过，不算使用。
+    fn accrue_online(&mut self, from: DateTime<Local>, to: DateTime<Local>, cap: i64) {
+        let step = (to - from).num_seconds();
+        if step > 0 && step <= cap {
+            self.pending_credit_s += step;
+        }
     }
 
     /// 只把 [from, to) 这段时间记到当前活跃的周期上。
@@ -571,6 +600,11 @@ impl CycleStore {
         let charge_min = self.close_charge(cfg, at, Some(level), "", "unplugged")?;
         self.last_wired = Some(false);
         self.open(cfg, at, level, quality_for(cfg, level), charge_min)?;
+        // 归档失败期间攒下的在线时间都属于这段新放电（设备一直在应答）
+        if let Some(c) = &mut self.current {
+            c.online_s += self.pending_credit_s;
+        }
+        self.pending_credit_s = 0;
         self.last_persist = Some(at);
         Ok(())
     }
@@ -1452,6 +1486,84 @@ mod tests {
         assert_eq!(
             cur["online_text"], "10m",
             "9:10→9:20 这 10 分钟要完整算给放电周期"
+        );
+    }
+
+    /// 拔线边沿还没补写，设备就不应答了：离线超时收尾前必须先按观测到的
+    /// 时间和电量把它补上，不能直接记成"失联、电量未知"。
+    #[test]
+    fn offline_timeout_settles_observed_unplug_first() {
+        let c = cfg("offline-edge");
+        let mut s = CycleStore::load(&c);
+        s.on_sample(&c, t(9, 0), 100, true).unwrap();
+
+        let path = c.cycles_path();
+        std::fs::remove_file(&path).ok();
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(s.on_sample(&c, t(10, 0), 93, false).is_err());
+        std::fs::remove_dir_all(&path).unwrap();
+
+        // 盘恢复了，但设备从此不再应答
+        s.on_offline(&c, t(10, 5)).unwrap();
+        s.on_offline(&c, t(10, 0) + ChronoDuration::hours(25))
+            .unwrap();
+
+        let charge = rows(&c, "charge");
+        assert_eq!(charge.len(), 1);
+        assert_eq!(charge[0][4], util::rfc3339(t(10, 0)), "按观测到的拔线时刻收尾");
+        assert_eq!(charge[0][6], "93", "结束电量是 93，不是空");
+        assert_eq!(charge[0][10], "partial", "不是 unknown_end");
+    }
+
+    /// 归档连续失败但设备每拍都在应答：恢复后这段在线时长不能丢。
+    #[test]
+    fn repeated_archive_failures_keep_online_seconds() {
+        let mut c = cfg("credit-accrue");
+        // 充电要够防抖窗口才会真的写行；节拍跟着调大，单拍间隔才不会超上限
+        c.tick_s = 300;
+        let mut s = CycleStore::load(&c);
+        s.on_sample(&c, t(9, 0), 100, true).unwrap();
+        s.on_sample(&c, t(9, 5), 100, true).unwrap();
+
+        let path = c.cycles_path();
+        std::fs::remove_file(&path).ok();
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(s.on_sample(&c, t(9, 10), 93, false).is_err());
+        assert!(s.on_sample(&c, t(9, 15), 93, false).is_err());
+        assert!(s.on_sample(&c, t(9, 20), 93, false).is_err());
+        std::fs::remove_dir_all(&path).unwrap();
+
+        // 3 拍写盘都失败，但设备每拍都在应答
+        s.on_sample(&c, t(9, 25), 93, false).unwrap();
+
+        let cur = s.current_json(t(9, 26), Some(93));
+        assert_eq!(
+            cur["online_text"], "15m",
+            "9:10→9:25 整整 15 分钟都要算给放电周期"
+        );
+    }
+
+    /// 失联收尾的充电时长不能留给后面某次拔线。
+    #[test]
+    fn unknown_end_charge_minutes_not_reused() {
+        let c = cfg("stale-charge-min");
+        let mut s = CycleStore::load(&c);
+        s.on_sample(&c, t(9, 0), 100, true).unwrap();
+        s.on_sample(&c, t(9, 30), 80, true).unwrap(); // 充了 30 分钟
+
+        s.on_offline(&c, t(9, 30) + ChronoDuration::hours(25))
+            .unwrap();
+        let charge = rows(&c, "charge");
+        assert_eq!(charge.len(), 1);
+        assert_eq!(charge[0][10], "unknown_end", "失联收尾");
+
+        // 之后拔线：新开的放电周期不该带上一段充电的时长
+        s.on_sample(&c, t(9, 30) + ChronoDuration::hours(26), 80, false)
+            .unwrap();
+        assert_eq!(
+            s.current.as_ref().expect("应已开出放电周期").charge_min,
+            0,
+            "失联收尾的充电没有对应的放电周期"
         );
     }
 
