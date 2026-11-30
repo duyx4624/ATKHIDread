@@ -7,7 +7,8 @@
     pwsh tools\backfill-charges.ps1            # 需先退出 hidread：会改 cycle-state.json 的 id
 
   参数：
-    -DataDir <路径>  数据目录，默认自动找 ..\data / .\data / C:\Apps\myapp\hidread\data
+    -DataDir <路径>  数据目录。显式传参时只认该目录，缺 cycles.csv 立刻退出；
+                     不传才去猜 ..\data / .\data / C:\Apps\myapp\hidread\data
     -DryRun          只打印，不写文件
     -Force           跳过"服务在跑"检查。**只用于在数据副本上验证**：
                      对生产数据边跑边改会导致进行中周期撞号
@@ -39,12 +40,16 @@ $ErrorActionPreference = 'Stop'
 
 function Resolve-DataDir {
     param([string]$Hint)
-    $cands = @()
-    if ($Hint) { $cands += $Hint }
-    $cands += (Join-Path $PSScriptRoot '..\data')
-    $cands += (Join-Path $PSScriptRoot 'data')
-    $cands += 'C:\Apps\myapp\hidread\data'
-    foreach ($c in $cands) {
+    # 显式指定时只认这一个目录：静默回退会把"空目录 / 拼错的路径"变成
+    # "改写另一处真实账本"（审查 P1-04）
+    if ($Hint) {
+        $p = [IO.Path]::GetFullPath($Hint)
+        if (-not (Test-Path (Join-Path $p 'cycles.csv'))) {
+            throw "指定的数据目录里没有 cycles.csv：$p`n显式传 -DataDir 时只认该目录，不会回退到其他账本。"
+        }
+        return $p
+    }
+    foreach ($c in @((Join-Path $PSScriptRoot '..\data'), (Join-Path $PSScriptRoot 'data'), 'C:\Apps\myapp\hidread\data')) {
         $p = [IO.Path]::GetFullPath($c)
         if (Test-Path (Join-Path $p 'cycles.csv')) { return $p }
     }
