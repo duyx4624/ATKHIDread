@@ -16,7 +16,7 @@ use crate::config::{Config, WIRED_PID};
 use crate::cycle::CycleStore;
 use crate::hid;
 use crate::history::{History, Point};
-use crate::session::SessionStore;
+use crate::session::{business_bounds, business_today, SessionStore};
 use crate::util;
 
 pub struct Snapshot {
@@ -95,12 +95,37 @@ pub struct App {
     device: Mutex<Option<Opened>>,
     /// 上一次实际等待的秒数（含抖动），用于盲区补偿的"半拍"
     last_gap_s: AtomicU64,
+    /// 首次失败时那个间隔的长度（末次成功 → 首次失败）。
+    ///
+    /// 判离线前会切到快探节拍，`last_gap_s` 已经不代表真实的边界间隔；
+    /// 补偿半拍必须用首败那一刻记下的值（审查 P2-14）。
+    fail_gap_s: AtomicU64,
 }
 
 impl App {
     pub fn new(cfg: Config) -> Self {
+        Self::build(cfg, false)
+    }
+
+    /// 只读构造：CLI 的 `sessions` / `cycles` / `daily` 用。
+    ///
+    /// 这些命令没有单实例锁，所以**不能**执行启动修复（归档过期会话、删快照），
+    /// 否则一次查询就会改动服务正在用的账本（审查 P1-01）。
+    pub fn new_readonly(cfg: Config) -> Self {
+        Self::build(cfg, true)
+    }
+
+    fn build(cfg: Config, readonly: bool) -> Self {
         let started = Local::now();
         let settings = Config::load_file_only();
+        let sessions = if readonly {
+            SessionStore::load_readonly(&cfg)
+        } else {
+            SessionStore::load(&cfg)
+        };
+        // 重启后第一拍之前，用状态文件里的最后观测初始化链路：否则失败分支的
+        // silent 永远从 0 起算，旧会话会被一直当成在线（审查 P2-06）
+        let last_seen = sessions.resume_last_seen();
         let mut inner = Inner {
             snapshot: Snapshot {
                 level: None,
@@ -116,10 +141,10 @@ impl App {
             link: Link {
                 online: false,
                 fails: 0,
-                last_seen: None,
+                last_seen,
                 offline_since: None,
             },
-            sessions: SessionStore::load(&cfg),
+            sessions,
             cycles: CycleStore::load(&cfg),
             history: History::new(),
             last_tick: None,
@@ -135,6 +160,7 @@ impl App {
             inner: Mutex::new(inner),
             device: Mutex::new(None),
             last_gap_s: AtomicU64::new(0),
+            fail_gap_s: AtomicU64::new(0),
         }
     }
 
@@ -215,10 +241,12 @@ impl App {
                 g.link.fails = 0;
                 g.link.last_seen = Some(now);
                 g.link.offline_since = None;
+                // 恢复应答后重置"首败间隔"，下一轮离线重新记
+                self.fail_gap_s.store(0, Ordering::Relaxed);
 
                 // 事件只在"真的开了新会话"时记：进程重启会恢复未结束的会话，
                 // 那不算一次 online 跳变（否则每重启一次事件流就多一条假 online）
-                let new_session = g.sessions.current().is_none();
+                let new_session = !g.sessions.tracking();
                 if !was_online && new_session {
                     self.event("online", &format!("{:04X}:{:04X}", iface.vid, iface.pid));
                 }
@@ -298,8 +326,28 @@ impl App {
         chrono::Duration::milliseconds((gap as i64) * 500)
     }
 
+    /// 判离线时用的半拍：优先取"末次成功 → 首次失败"的真实间隔。
+    ///
+    /// 确认离线往往要等 2 次以上失败，此时节拍已切成快探，
+    /// 用 `half_gap()` 会把边界拉向失败一侧、系统性少记在线（审查 P2-14）。
+    fn close_half(&self) -> chrono::Duration {
+        let first = self.fail_gap_s.load(Ordering::Relaxed);
+        let gap = if first > 0 {
+            first
+        } else {
+            self.last_gap_s.load(Ordering::Relaxed)
+        };
+        let gap = if gap == 0 { self.cfg.tick_s.max(5) } else { gap };
+        chrono::Duration::milliseconds((gap as i64) * 500)
+    }
+
     fn mark_failure(&self, now: DateTime<Local>) {
         let mut g = self.inner.lock().unwrap();
+        if g.link.fails == 0 {
+            // 第一次失败：把刚刚等过去的那段时间记下来，它才是真实的边界间隔
+            self.fail_gap_s
+                .store(self.last_gap_s.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
         g.link.fails += 1;
         // 静默从"最后一次成功读取"起算——那时鼠标已经休眠（休眠期间一直在上报），
         // 所以休眠档位已经隐含在 last_seen 里，这里只需追加确认时间，
@@ -314,30 +362,42 @@ impl App {
         // 配置允许 1（首次失败且静默够久就判离线），不要再静默抬到 2
         let threshold = self.cfg.offline_after_fails.max(1);
 
-        if g.link.online && silent >= limit && g.link.fails >= threshold {
-            g.link.online = false;
-            g.link.offline_since = Some(now);
-            // 盲区补偿：两次采样之间发生了什么无法知道，取半拍作为期望中点——
-            // 有时多记半拍、有时少记半拍，期望误差为零，而不是固定少记半拍
-            let half = self.half_gap();
-            let end = g
-                .link
-                .last_seen
-                .map(|t| (t + half).min(now))
-                .unwrap_or(now);
-            self.event("offline", &format!("fails={} silent={}s", g.link.fails, silent));
-            if let Err(e) = g.sessions.close(&self.cfg, end, "no_reply") {
-                eprintln!("会话收尾失败：{e:#}");
-            }
-            let point = Point {
-                at: now,
-                level: None,
-                wired: g.snapshot.wired,
-                online: false,
-                read_ms: 0,
-            };
-            if let Err(e) = g.history.record(&self.cfg, point, true) {
-                eprintln!("历史写入失败：{e:#}");
+        if silent >= limit && g.link.fails >= threshold {
+            if g.link.online {
+                g.link.online = false;
+                g.link.offline_since = Some(now);
+                // 盲区补偿：两次采样之间发生了什么无法知道，取半拍作为期望中点——
+                // 有时多记半拍、有时少记半拍，期望误差为零，而不是固定少记半拍
+                let half = self.close_half();
+                let end = g
+                    .link
+                    .last_seen
+                    .map(|t| (t + half).min(now))
+                    .unwrap_or(now);
+                self.event("offline", &format!("fails={} silent={}s", g.link.fails, silent));
+                if let Err(e) = g.sessions.close(&self.cfg, end, "no_reply") {
+                    eprintln!("会话收尾失败：{e:#}");
+                }
+                let point = Point {
+                    at: now,
+                    level: None,
+                    wired: g.snapshot.wired,
+                    online: false,
+                    read_ms: 0,
+                };
+                if let Err(e) = g.history.record(&self.cfg, point, true) {
+                    eprintln!("历史写入失败：{e:#}");
+                }
+            } else if g.sessions.resume_last_seen().is_some() {
+                // 重启后恢复的会话一直没应答：按最后观测收尾。
+                // 不收尾的话 `/daily`、`/session` 会把它一路算到当前时刻（审查 P2-06）
+                self.event(
+                    "offline",
+                    &format!("resume_no_reply fails={} silent={}s", g.link.fails, silent),
+                );
+                if let Err(e) = g.sessions.close_resume(&self.cfg, "no_reply") {
+                    eprintln!("待确认会话收尾失败：{e:#}");
+                }
             }
         }
 
@@ -479,6 +539,9 @@ impl App {
             "ok": true,
             "version": env!("CARGO_PKG_VERSION"),
             "uptime_s": (now - self.started).num_seconds().max(0),
+            // 实例代次：设置页用它确认"答复我的确实是新实例"，
+            // 比 uptime_s < 20 可靠（老进程刚启动时也可能很年轻）
+            "started_unix": util::unix(self.started),
             "present": g.snapshot.present,
             "last_age_s": g.snapshot.updated_at.map(|t| (now - t).num_seconds()),
             "last_error": g.snapshot.error,
@@ -549,11 +612,7 @@ impl App {
     pub fn week_json(&self, start: Option<&str>, days: i64) -> Value {
         let now = Local::now();
         // 与 daily 同步：业务日 04:00 起，凌晨未睡时"今天"仍是前一天
-        let today = if chrono::Timelike::hour(&now) < 4 {
-            now.date_naive() - CDur::days(1)
-        } else {
-            now.date_naive()
-        };
+        let today = business_today(now);
         let days = days.clamp(1, 60);
 
         let start_date = start
@@ -572,21 +631,19 @@ impl App {
         let store = { self.inner.lock().unwrap().sessions.clone() };
         let (from_h, to_h) = store.active_range(&self.cfg, 30);
 
-        // 业务日：每天从 04:00 到次日 03:59
-        let day0 = start_date
-            .and_hms_opt(4, 0, 0)
-            .and_then(|d| d.and_local_timezone(Local).single())
-            .map(|d| d.timestamp())
-            .unwrap_or(0);
-        // 画图用合并区间（视觉连续），统计用原始区间（不把休眠算进时长）
-        let segs = store.intervals_between(&self.cfg, day0, day0 + days * 86_400, now, true);
-        let raw = store.intervals_between(&self.cfg, day0, day0 + days * 86_400, now, false);
+        // 业务日边界逐日按本地 04:00 换算：夏令时切换日相邻边界不是 86400 秒，
+        // 用固定步进会让后面的列整体偏移（审查 P2-09）
+        let bounds = business_bounds(start_date, days);
+        let win_to = bounds[days as usize];
+        // 只读一次 CSV，派生"合并区间（画图）"与"原始区间（统计）"两个视图
+        let raw = store.spans_between(&self.cfg, bounds[0], win_to, now);
+        let segs = SessionStore::merge(&raw, (self.cfg.sleep_s as i64 * 3).max(300));
 
         let mut days_out = Vec::new();
         let mut total = 0i64;
-        for i in 0..days {
-            let d0 = day0 + i * 86_400;
-            let d1 = d0 + 86_400;
+        for i in 0..days as usize {
+            let d0 = bounds[i];
+            let d1 = bounds[i + 1];
             let mut items: Vec<Value> = Vec::new();
             for (a, b) in &segs {
                 let x = (*a).max(d0);
@@ -605,7 +662,7 @@ impl App {
             }
             total += day_total;
             days_out.push(json!({
-                "date": (start_date + CDur::days(i)).format("%Y-%m-%d").to_string(),
+                "date": (start_date + CDur::days(i as i64)).format("%Y-%m-%d").to_string(),
                 "segments": items,
                 "total_s": day_total,
             }));
@@ -694,16 +751,22 @@ impl App {
             let g = self.inner.lock().unwrap();
             (g.snapshot.level, g.cycles.clone())
         };
+        // 列表与统计共用一次读盘：以前是各读一遍 cycles.csv
+        let rows = util::read_rows(&self.cfg.cycles_path());
         json!({
             "current": cycles.current_json(now, level),
             "charge": cycles.charge_json(now),
-            "history": CycleStore::history(&self.cfg, limit),
-            "stats": CycleStore::stats(&self.cfg),
+            "history": CycleStore::history_from(&rows, limit),
+            "stats": CycleStore::stats_from(&rows),
         })
     }
 }
 
-fn open_target(cfg: &Config) -> Result<Opened> {
+/// 枚举并打开电量接口。
+///
+/// 服务与 `hidread once` 共用这一处：候选筛选（VID / PID / UsagePage / 输出报告
+/// 长度）与"有线模式优先"的策略只该有一份实现，否则两条路径迟早选出不同接口。
+pub fn open_device(cfg: &Config) -> Result<(hid::HidIface, hid::Device)> {
     let ifaces = hid::enumerate()?;
     let mut cands: Vec<hid::HidIface> = ifaces
         .into_iter()
@@ -717,15 +780,21 @@ fn open_target(cfg: &Config) -> Result<Opened> {
 
     if cands.is_empty() {
         return Err(anyhow!(
-            "未找到电量接口（VID={:04X}, UsagePage=0x{:04X}）",
+            "没有找到电量接口（VID={:04X}, UsagePage=0x{:04X}），dongle/线缆插好了吗？",
             cfg.vid,
             cfg.usage_page
         ));
     }
 
+    // 插着线时优先有线接口：无线接口可能仍在，但不会给出有效帧
     cands.sort_by_key(|i| if i.pid == WIRED_PID { 0 } else { 1 });
     let iface = cands.remove(0);
     let dev = hid::Device::open(&iface)?;
+    Ok((iface, dev))
+}
+
+fn open_target(cfg: &Config) -> Result<Opened> {
+    let (iface, dev) = open_device(cfg)?;
     Ok(Opened { iface, dev })
 }
 

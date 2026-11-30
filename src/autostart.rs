@@ -1,8 +1,11 @@
 //! 开机自启：写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`。
 //!
 //! 只动当前用户、只写一个值，不需要管理员权限，也不需要计划任务。
-//! 注册的命令里必须带上**绝对** `--data-dir`：登录时进程的工作目录不是 exe 所在目录，
-//! 用相对路径会把数据写到 System32 去。
+//!
+//! 注册的命令**不再带** `--data-dir`：数据目录由 exe 同级的 `config.json` 决定
+//! （相对路径也按 exe 目录解析），网页上改了数据目录，下次开机就跟着生效。
+//! 旧版把绝对路径钉在注册表里，命令行优先级又高于配置文件，于是"网页改目录"
+//! 对自启实例永远不生效（审查 P2-07）。
 
 use std::path::{Path, PathBuf};
 
@@ -18,20 +21,70 @@ use windows::Win32::System::Registry::{
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const VALUE_NAME: &str = "hidread";
 
-/// 写入自启项，返回实际注册的命令行。
-pub fn install(data_dir: &Path) -> Result<String> {
+/// 期望写入的命令行（纯计算，不碰注册表）。
+///
+/// 不带 `--data-dir`：数据目录由 exe 同级的 `config.json` 决定，
+/// 这样设置页改了数据目录，自启实例也用的是新目录。
+pub fn command() -> Result<String> {
     let exe = std::env::current_exe().context("取可执行文件路径失败")?;
     let exe = strip_extended(exe);
-    let data = std::path::absolute(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
-    let data = strip_extended(data);
+    Ok(format!("\"{}\" serve --autostart", exe.display()))
+}
 
-    let cmd = format!(
-        "\"{}\" serve --data-dir \"{}\" --autostart",
-        exe.display(),
-        data.display()
-    );
+/// 写入自启项，返回实际注册的命令行。
+pub fn install() -> Result<String> {
+    let cmd = command()?;
     set_value(&cmd)?;
     Ok(cmd)
+}
+
+/// 把旧版"钉了 --data-dir"的自启命令迁移成新格式。
+///
+/// 只在钉的目录**正是当前数据目录**时迁移：指向别处说明用户刻意把数据放在那里，
+/// 静默改写会让他的历史数据看起来"消失"。
+pub fn migrate_if_stale(current_data_dir: &Path) -> Result<bool> {
+    let Some(cmd) = status()? else {
+        return Ok(false);
+    };
+    let Some(pinned) = parse_data_dir_arg(&cmd) else {
+        return Ok(false);
+    };
+    let pinned = std::path::absolute(&pinned).unwrap_or(pinned);
+    let current = std::path::absolute(current_data_dir)
+        .unwrap_or_else(|_| current_data_dir.to_path_buf());
+    if !same_path(&pinned, &current) {
+        return Ok(false);
+    }
+    install()?;
+    Ok(true)
+}
+
+/// 从命令行里抠出 `--data-dir` 的取值（支持带引号与不带引号两种写法）。
+fn parse_data_dir_arg(cmd: &str) -> Option<PathBuf> {
+    let idx = cmd.find("--data-dir")?;
+    let rest = cmd[idx + "--data-dir".len()..].trim_start();
+    if let Some(stripped) = rest.strip_prefix('"') {
+        let end = stripped.find('"')?;
+        return Some(PathBuf::from(&stripped[..end]));
+    }
+    let end = rest
+        .find(char::is_whitespace)
+        .unwrap_or_else(|| rest.len());
+    if end == 0 {
+        return None;
+    }
+    Some(PathBuf::from(&rest[..end]))
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| {
+        std::fs::canonicalize(p)
+            .map(|x| strip_extended(x))
+            .unwrap_or_else(|_| p.to_path_buf())
+            .to_string_lossy()
+            .to_lowercase()
+    };
+    norm(a) == norm(b)
 }
 
 /// 删除自启项；原本不存在时返回 `false`。

@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,17 +22,17 @@ use crate::util;
 
 type Body = Response<Cursor<Vec<u8>>>;
 
-pub fn bind(app: &App) -> Result<Server> {
-    let addr = app.cfg.socket_addr();
+pub fn bind(cfg: &Config) -> Result<Server> {
+    let addr = cfg.socket_addr();
     let server = Server::http(&addr).map_err(|e| anyhow!("监听 {addr} 失败：{e}"))?;
 
     eprintln!(
         "[{}] hidread 已启动：http://{addr}  tick={}s  vid={:04X}  pids={:?}  data={}",
         Local::now().format("%Y-%m-%d %H:%M:%S"),
-        app.cfg.tick_s,
-        app.cfg.vid,
-        app.cfg.pids.iter().map(|p| format!("{p:04X}")).collect::<Vec<_>>(),
-        app.cfg.data_dir.display()
+        cfg.tick_s,
+        cfg.vid,
+        cfg.pids.iter().map(|p| format!("{p:04X}")).collect::<Vec<_>>(),
+        cfg.data_dir.display()
     );
 
     Ok(server)
@@ -246,17 +247,6 @@ fn remote_is_local(req: &Request) -> bool {
         .unwrap_or(false)
 }
 
-/// 设置页里的 `data_dir` 可能是相对路径；注册自启必须写绝对路径，
-/// 否则登录时 CWD 不同会把数据写进 System32。
-fn effective_data_dir(raw: &std::path::Path) -> std::path::PathBuf {
-    if raw.is_absolute() {
-        return raw.to_path_buf();
-    }
-    crate::config::config_path()
-        .and_then(|p| p.parent().map(|d| d.join(raw)))
-        .unwrap_or_else(|| raw.to_path_buf())
-}
-
 fn config_json(app: &App) -> Value {
     let mut v = app.settings.to_json();
     // 自启不在 config.json 里，实时读注册表
@@ -265,6 +255,13 @@ fn config_json(app: &App) -> Value {
     v["data_dir_effective"] = json!(app.cfg.data_dir.display().to_string());
     v
 }
+
+/// 保存与重启是一个受控事务：同一时刻只允许一个保存在跑。
+///
+/// `SHUTTING_DOWN` 只是"对外张贴"的牌子，不能当互斥量用——四个 worker 可以同时
+/// 通过它的检查，于是两份有效保存互相覆盖、各自排一次重启（审查 P2-08）。
+/// 真正串行化靠这把锁；牌子在副作用之前竖起，后来者会拿到明确的 503。
+static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn save_config(app: &App, body: &str) -> Body {
     let Ok(v) = serde_json::from_str::<Value>(body) else {
@@ -283,20 +280,33 @@ fn save_config(app: &App, body: &str) -> Body {
         return json_resp(400, &json!({"ok": false, "error": format!("{e}")}));
     }
 
-    // 开机自启写注册表，不属于 config.json，也不需要重启
+    // 以上都是只读校验；下面开始动副作用，全程持锁
+    let Ok(_guard) = SAVE_LOCK.lock() else {
+        return json_resp(
+            500,
+            &json!({"ok": false, "error": "保存锁不可用，请重启服务"}),
+        );
+    };
+    if crate::SHUTTING_DOWN.load(Ordering::SeqCst) {
+        return json_resp(
+            503,
+            &json!({"ok": false, "error": "服务正在重启，请等页面提示已生效后再保存"}),
+        );
+    }
+    // 副作用开始前先竖牌子：并发的第二个保存会拿到 503，而不是各排一次重启
+    crate::SHUTTING_DOWN.store(true, Ordering::SeqCst);
+
     let want_auto = v.get("autostart").and_then(Value::as_bool);
     let has_auto = autostart::status().map(|s| s.is_some()).unwrap_or(false);
-    let mut auto_changed = false;
-    if let Some(want) = want_auto {
+    let want = want_auto.unwrap_or(has_auto);
+    let changed = next.to_json() != app.settings.to_json();
+
+    if !changed {
+        // 只改了开机自启：写注册表即生效，不重启
+        let mut auto_changed = false;
         if want != has_auto {
-            let res = if want {
-                // 用这次保存后的数据目录：同一次保存里改了 data_dir 又开了自启时，
-                // 注册表不能还指向旧路径
-                autostart::install(&effective_data_dir(&next.data_dir)).map(|_| ())
-            } else {
-                autostart::uninstall().map(|_| ())
-            };
-            if let Err(e) = res {
+            if let Err(e) = set_autostart(want) {
+                crate::SHUTTING_DOWN.store(false, Ordering::SeqCst);
                 return json_resp(
                     500,
                     &json!({"ok": false, "error": format!("设置开机自启失败：{e:#}")}),
@@ -304,45 +314,93 @@ fn save_config(app: &App, body: &str) -> Body {
             }
             auto_changed = true;
         }
-    }
-
-    let changed = next.to_json() != app.settings.to_json();
-    if !changed {
-        // 只改了自启：不写文件、不重启
+        crate::SHUTTING_DOWN.store(false, Ordering::SeqCst);
         return json_resp(
             200,
             &json!({
                 "ok": true,
                 "restarting": false,
                 "changed": auto_changed,
-                "autostart": want_auto.unwrap_or(has_auto),
+                "autostart": want,
             }),
         );
     }
 
-    match next.save() {
-        Ok(path) => {
-            // 先竖牌子再排队：这 700ms 内新到的保存请求会拿到明确的 503，
-            // 而不是被一个即将 exit 的进程静默丢弃
-            crate::SHUTTING_DOWN.store(true, std::sync::atomic::Ordering::SeqCst);
-            // 先把响应发回去，再重启，避免浏览器拿到连接重置
-            std::thread::spawn(|| {
-                std::thread::sleep(Duration::from_millis(700));
-                if let Err(e) = crate::restart() {
-                    eprintln!("自动重启失败：{e:#}");
-                    // 没退成就得把牌子摘了，否则服务从此拒收保存
-                    crate::SHUTTING_DOWN.store(false, std::sync::atomic::Ordering::SeqCst);
-                }
-            });
-            json_resp(
-                200,
-                &json!({"ok": true, "restarting": true, "path": path.display().to_string()}),
-            )
+    // 回滚用：配置写坏之前的样子
+    let prev = crate::config::config_path().and_then(|p| std::fs::read(p).ok());
+    let path = match next.save() {
+        Ok(p) => p,
+        Err(e) => {
+            crate::SHUTTING_DOWN.store(false, Ordering::SeqCst);
+            return json_resp(
+                500,
+                &json!({"ok": false, "error": format!("写配置文件失败：{e:#}")}),
+            );
         }
-        Err(e) => json_resp(
-            500,
-            &json!({"ok": false, "error": format!("写配置文件失败：{e:#}")}),
-        ),
+    };
+
+    // 自启命令里只有 exe + `serve --autostart`，数据目录由这份配置决定。
+    // 命令与注册表里的不同才重写：改了数据目录/换了 exe 位置能跟上，
+    // 其余情况不白动注册表（写注册表失败不该让一次无辜的保存报错）。
+    if want {
+        let desired = autostart::command().unwrap_or_default();
+        let current = if has_auto {
+            autostart::status().ok().flatten()
+        } else {
+            None
+        };
+        if current.as_deref() != Some(desired.as_str()) {
+            if let Err(e) = set_autostart(true) {
+                // 配置写了、注册表没写成功：回滚配置，别留"文件改了但没生效"的半截状态
+                if let Some(bytes) = prev {
+                    let _ = std::fs::write(&path, bytes);
+                }
+                crate::SHUTTING_DOWN.store(false, Ordering::SeqCst);
+                return json_resp(
+                    500,
+                    &json!({"ok": false, "error": format!("设置开机自启失败：{e:#}")}),
+                );
+            }
+        }
+    } else if has_auto {
+        let _ = set_autostart(false);
+    }
+
+    // 监听地址变了：新实例不再答复旧地址，页面必须被明确告知去新地址，
+    // 否则它只能对着一个永远不会有人接的端口轮询（审查 P2-08）
+    let next_url = if next.socket_addr() != app.cfg.socket_addr() {
+        Some(format!("http://{}/", next.socket_addr()))
+    } else {
+        None
+    };
+
+    // 先把响应发回去，再重启，避免浏览器拿到连接重置
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_millis(700));
+        if let Err(e) = crate::restart() {
+            eprintln!("自动重启失败：{e:#}");
+            // 没退成就得把牌子摘了，否则服务从此拒收保存
+            crate::SHUTTING_DOWN.store(false, Ordering::SeqCst);
+        }
+    });
+
+    json_resp(
+        200,
+        &json!({
+            "ok": true,
+            "restarting": true,
+            "path": path.display().to_string(),
+            "next_url": next_url,
+            "autostart": want,
+        }),
+    )
+}
+
+fn set_autostart(want: bool) -> Result<()> {
+    if want {
+        autostart::install().map(|_| ())
+    } else {
+        autostart::uninstall().map(|_| ())
     }
 }
 
@@ -804,6 +862,13 @@ $('f').addEventListener('submit',async e=>{
     else body[k]=el.value.trim();
   }
   $('save').disabled=true; $('msg').textContent='保存中…'; $('msg').className='msg';
+  // 记下当前实例的启动时刻：重启后 /health 必须报另一个值。
+  // 只靠 uptime_s<20 会把"老进程本来就很年轻"误判成重启成功。
+  let prevStart=null;
+  try{
+    const h0=await fetch('/health',{cache:'no-store'});
+    if(h0.ok)prevStart=(await h0.json()).started_unix;
+  }catch(_){}
   // fetch 默认没有超时：连接被内核接住但没人处理时会永远等下去，
   // 页面就卡在"保存中"。12 秒足够走完保存 + 一次重启。
   const ctl=new AbortController();
@@ -820,6 +885,14 @@ $('f').addEventListener('submit',async e=>{
       $('save').disabled=false;
       return;
     }
+    if(j.next_url){
+      // 端口/监听地址变了：旧地址马上没人听，跨源轮询也过不去，
+      // 只能明确告诉用户去哪个新地址（审查 P2-08）
+      toast('已保存，监听地址已变更');
+      $('msg').innerHTML='服务已在 <a href="'+j.next_url+'" target="_blank" rel="noreferrer">'+j.next_url+'</a> 重启，请打开新地址';
+      $('save').disabled=false;
+      return;
+    }
     toast('已保存，正在重启…');
     $('msg').textContent='服务重启中…';
     for(let i=0;i<25;i++){
@@ -828,8 +901,11 @@ $('f').addEventListener('submit',async e=>{
         const h=await fetch('/health',{cache:'no-store'});
         if(!h.ok) continue;              // 退场中的老进程会回 503
         const jh=await h.json();
-        // 第二道保险：uptime 太长的不是新实例
-        if(jh.ok&&typeof jh.uptime_s==='number'&&jh.uptime_s<20){
+        // 实例代次变了才算重启完成；拿不到 started_unix 时退回 uptime 判断
+        const fresh=(typeof prevStart==='number'&&typeof jh.started_unix==='number')
+          ? jh.started_unix!==prevStart
+          : (typeof jh.uptime_s==='number'&&jh.uptime_s<20);
+        if(jh.ok&&fresh){
           toast('已重启，设置生效'); $('msg').textContent='已生效'; $('save').disabled=false; loadStatus(); return;
         }
       }catch(_){}
@@ -845,8 +921,6 @@ $('f').addEventListener('submit',async e=>{
   }finally{ clearTimeout(guard); }
 });
 // ---------- 缩略图 / 放大 ----------
-let dailyCache=[];
-let cycleRows=[], cycleStats=null;
 let curveHours=7;
 let lastWeek=null, weekAbort=null;
 const CURVE_RANGES=[1,3,7,30];
@@ -1051,8 +1125,6 @@ function rrect(ctx,x,y,w,h,r){
   else{ctx.moveTo(x+r,y);ctx.arcTo(x+w,y,x+w,y+h,r);ctx.arcTo(x+w,y+h,x,y+h,r);ctx.arcTo(x,y+h,x,y,r);ctx.arcTo(x,y,x+w,y,r);}
   ctx.fill();
 }
-function fmtDate(d){return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');}
-function shiftDate(s,n){const d=s?new Date(s+'T00:00:00'):new Date();d.setDate(d.getDate()+n);return fmtDate(d);}
 function placeTip(tip,host,x,y){
   tip.style.display='block';
   const tw=tip.offsetWidth,th=tip.offsetHeight;
@@ -1063,23 +1135,28 @@ function placeTip(tip,host,x,y){
   tip.style.left=left+'px';
   tip.style.top=top+'px';
 }
-function hourOff(ts){const d=new Date(ts*1000);return ((d.getHours()+20)%24)+d.getMinutes()/60+d.getSeconds()/3600;}
+// 业务日偏移：以该列自己的 04:00 为原点。
+// 旧写法把"本地 04:00"一律映射成 0，于是上一列"03:30→04:00"的终点被画回顶端，
+// 半小时的色块缩成 3 像素细线（审查 P2-10）。按列起点算，终点自然落在 24。
+function segOff(dateStr,ts){const t=new Date(dateStr+'T04:00:00').getTime()/1000;return (ts-t)/3600;}
 function hourLabel(off){return String((4+off)%24).padStart(2,'0')+':00';}
 function hhmm(t){const d=new Date(t*1000);return String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0');}
 
 // 日历周视图：7 列＝周一到周日，纵轴＝自学习出来的活跃时段，色块＝一次在线区间
-function drawWeek(cv,week,height,opts){
-  opts=opts||{};
+function drawWeek(cv,week,height){
   const dpr=window.devicePixelRatio||1;
   const W=cv.clientWidth||700,H=height;
   cv.width=Math.round(W*dpr);cv.height=Math.round(H*dpr);cv.style.height=H+'px';
   const ctx=cv.getContext('2d');ctx.setTransform(dpr,0,0,dpr,0,0);
   ctx.clearRect(0,0,W,H);
 
-  const padL=42,padR=10,padT=opts.big?46:34,padB=8;
+  const padL=42,padR=10,padT=34,padB=8;
   const from=week.range.from,to=week.range.to,span=Math.max(1,to-from);
   const colW=(W-padL-padR)/7,plotH=H-padT-padB;
-  const yOf=t=>padT+(hourOff(t)-from)/span*plotH;
+  // 每列用自己的业务日起点换算纵坐标：跨 04:00 的区间终点才不会绕回顶端
+  // 纵坐标先夹到本列的可视时段 [from,to]：色块可以画到轴线末端，但不会溢到刻度外
+  const offOf=(dateStr,ts)=>Math.min(to,Math.max(from,segOff(dateStr,ts)));
+  const yOf=(dateStr,ts)=>padT+(offOf(dateStr,ts)-from)/span*plotH;
   const todayIdx=week.days.findIndex(d=>d.date===week.today);
 
   // 今天列底色
@@ -1109,19 +1186,18 @@ function drawWeek(cv,week,height,opts){
     const cx=padL+i*colW+colW/2, dayNum=Number(d.date.slice(8,10));
     ctx.textAlign='center';
     if(i===todayIdx){
-      const bw=opts.big?36:26, bh=opts.big?42:32, by=6;
       ctx.fillStyle='#185fa5';
-      rrect(ctx,cx-bw/2,by,bw,bh,9);
+      rrect(ctx,cx-13,6,26,32,9);
       ctx.fillStyle='#fff';
-      ctx.font=(opts.big?'11px':'10px')+' system-ui';
-      ctx.fillText(WK[i],cx,by+(opts.big?12:10));
-      ctx.font=(opts.big?'13px':'11px')+' 600 system-ui';
-      ctx.fillText(String(dayNum),cx,by+(opts.big?29:23));
+      ctx.font='10px system-ui';
+      ctx.fillText(WK[i],cx,16);
+      ctx.font='11px 600 system-ui';
+      ctx.fillText(String(dayNum),cx,29);
     }else{
-      ctx.fillStyle='#8b98a5';ctx.font=(opts.big?'11px':'10px')+' system-ui';
-      ctx.fillText(WK[i],cx,opts.big?16:12);
-      ctx.fillStyle='#5b6b7c';ctx.font=(opts.big?'13px':'11px')+' system-ui';
-      ctx.fillText(String(dayNum),cx,opts.big?32:25);
+      ctx.fillStyle='#8b98a5';ctx.font='10px system-ui';
+      ctx.fillText(WK[i],cx,12);
+      ctx.fillStyle='#5b6b7c';ctx.font='11px system-ui';
+      ctx.fillText(String(dayNum),cx,25);
     }
   });
 
@@ -1130,7 +1206,7 @@ function drawWeek(cv,week,height,opts){
   week.days.forEach((d,i)=>{
     const x=padL+i*colW+3, w=Math.max(2,colW-6);
     for(const seg of d.segments){
-      const y1=yOf(seg[0]),y2=yOf(seg[1]),bh=Math.max(3,y2-y1);
+      const y1=yOf(d.date,seg[0]),y2=yOf(d.date,seg[1]),bh=Math.max(3,y2-y1);
       ctx.fillStyle=i===todayIdx?'rgba(24,95,165,.5)':'rgba(24,95,165,.28)';
       rrect(ctx,x,y1,w,bh,Math.min(3,w/4));
       blocks.push({x:x,y:y1,w:w,h:bh,day:d.date,s:seg[0],e:seg[1]});
@@ -1139,7 +1215,7 @@ function drawWeek(cv,week,height,opts){
 
   // 当前时间线
   if(todayIdx>=0){
-    const nh=hourOff(Date.now()/1000);   // 必须用业务日偏移，不能用自然小时
+    const nh=segOff(week.today,Date.now()/1000);   // 必须在今天这一列自己的业务日坐标里算
     if(nh>=from&&nh<=to){
       const yy=padT+(nh-from)/span*plotH;
       ctx.strokeStyle='#e5533d';ctx.lineWidth=1.5;
@@ -1150,7 +1226,6 @@ function drawWeek(cv,week,height,opts){
   }
   ctx.lineWidth=1;
   cv._wkBlocks=blocks;
-  if(opts.hover)mountWeekHover(cv);
 }
 // 30 天宽视图：左侧固定时间轴 + 右侧横向拖动
 function drawWeekWide(host,week,opts){
@@ -1215,8 +1290,10 @@ function drawWeekWide(host,week,opts){
   week.days.forEach((d,i)=>{
     const x=i*colW+2,w=colW-4;
     for(const seg of d.segments){
-      const y1=padT+(hourOff(seg[0])-from)/span*plotH;
-      const y2=padT+(hourOff(seg[1])-from)/span*plotH;
+      const o1=Math.min(to,Math.max(from,segOff(d.date,seg[0])));
+      const o2=Math.min(to,Math.max(from,segOff(d.date,seg[1])));
+      const y1=padT+(o1-from)/span*plotH;
+      const y2=padT+(o2-from)/span*plotH;
       const bh=Math.max(3,y2-y1);
       ctx.fillStyle=i===todayIdx?'rgba(24,95,165,.5)':'rgba(24,95,165,.3)';
       rrect(ctx,x,y1,w,bh,2);
@@ -1225,7 +1302,7 @@ function drawWeekWide(host,week,opts){
   });
 
   if(todayIdx>=0){
-    const nh=hourOff(Date.now()/1000);
+    const nh=segOff(week.today,Date.now()/1000);
     if(nh>=from&&nh<=to){
       const yy=padT+(nh-from)/span*plotH;
       ctx.strokeStyle='#e5533d';ctx.lineWidth=1.5;
@@ -1243,7 +1320,8 @@ function drawWeekWide(host,week,opts){
 }
 function mountWeekWideHover(host,cv){
   const sc=host.querySelector('#week-scroll');
-  host.querySelectorAll('.curve-tip').forEach(n=>n.remove());
+  // 两类浮层都要清：只清 .curve-tip 的话，每次重绘都会多叠一个 .heat-tip
+  host.querySelectorAll('.curve-tip,.heat-tip').forEach(n=>n.remove());
   const tip=document.createElement('div');tip.className='heat-tip';tip.style.display='none';
   host.appendChild(tip);
 
@@ -1273,22 +1351,6 @@ function fitOn(cv,fn){
   cv._ro.observe(cv);
 }
 
-function mountWeekHover(cv){
-  const host=cv.parentElement;
-  if(getComputedStyle(host).position==='static')host.style.position='relative';
-  host.querySelectorAll('.curve-tip').forEach(n=>n.remove());
-  const tip=document.createElement('div');tip.className='heat-tip';tip.style.display='none';
-  host.appendChild(tip);
-  cv.onmousemove=e=>{
-    const r=cv.getBoundingClientRect();
-    const mx=e.clientX-r.left,my=e.clientY-r.top;
-    const b=(cv._wkBlocks||[]).find(b=>mx>=b.x-3&&mx<=b.x+b.w+3&&my>=b.y-2&&my<=b.y+b.h+2);
-    if(!b){tip.style.display='none';return;}
-    tip.innerHTML=b.day.slice(5)+' '+hhmm(b.s)+'–'+hhmm(b.e)+' · <b>'+fmtDur(b.e-b.s)+'</b>';
-    placeTip(tip,host,cv.offsetLeft+b.x+b.w/2,cv.offsetTop+b.y-6);
-  };
-  cv.onmouseleave=()=>{tip.style.display='none';};
-}
 function renderDaily(tbody,days,full){
   tbody.innerHTML=days.map(d=>{
     if(full){
@@ -1348,19 +1410,18 @@ async function loadPanels(){
       // 单独兜底：周期接口挂了不该让曲线和时段一起白屏
       fetch('/cycles?limit=100',{cache:'no-store'}).then(r=>r.json()).catch(()=>null)
     ]);
-    dailyCache=d.days.slice().reverse();
+    const dailyCache=d.days.slice().reverse();
     drawCurve($('curve-thumb'),h.points,false);
     renderDaily($('daily-body'),dailyCache,false);
     lastWeek=w;
-    drawWeek($('week-thumb'),w,280,{});
-    fitOn($('week-thumb'),()=>{if(lastWeek)drawWeek($('week-thumb'),lastWeek,280,{});});
+    drawWeek($('week-thumb'),w,280);
+    fitOn($('week-thumb'),()=>{if(lastWeek)drawWeek($('week-thumb'),lastWeek,280);});
     $('week-sum').textContent='本周合计 '+fmtDur(w.total_s)+' · 每天平均 '+fmtDur(Math.round(w.total_s/7))
       +' · 时间轴 '+hourLabel(w.range.from)+'–'+hourLabel(w.range.to)+'（近 30 天学习）';
     if(cy){
-      cycleRows=cy.history||[];
-      cycleStats=cy.stats;
+      const cycleRows=cy.history||[];
       renderCycles($('cycle-body'),cycleRows.slice(0,10),false);
-      $('cycle-sum').textContent=cycleSummary(cycleStats);
+      $('cycle-sum').textContent=cycleSummary(cy.stats);
     }else{
       $('cycle-sum').textContent='周期记录读取失败';
     }

@@ -109,39 +109,40 @@ impl History {
         Ok(())
     }
 
-    /// 桶降采样：把 `points` 压缩到 ≤`max` 个点。
+    /// 桶降采样：把 `points` 压缩到约 `max` 个点。
     ///
-    /// 30 天 × 60s 节拍 ≈ 4.3 万点，直接返回给浏览器是 ~2MB JSON，
-    /// 画线也会卡。按桶取平均电量、多数派 wired/online。
+    /// 先按「在线/离线 × 有线/无线」切成连续段，**每段至少保留一个点**，
+    /// 再在段内做桶平均。旧实现直接按全局桶投票，`在线 → 离线 → 在线` 的桶
+    /// 会投出一个在线点，离线断点就这么消失（审查 P2-15）——而曲线正是靠
+    /// `level: null` 断开的，丢掉断点等于把断链画成直线。
+    ///
+    /// 转折点优先于点数预算：状态段多于预算时宁可多几点，也不抹掉断点。
     pub fn downsample(points: Vec<Point>, max: usize) -> Vec<Point> {
         let n = points.len();
         if max == 0 || n <= max {
             return points;
         }
-        let bucket = n.div_ceil(max);
-        points
-            .chunks(bucket)
-            .map(|c| {
-                let levels: Vec<u32> = c.iter().filter_map(|p| p.level).map(|v| v as u32).collect();
-                let wired = c.iter().filter(|p| p.wired).count() * 2 >= c.len();
-                let online = c.iter().filter(|p| p.online).count() * 2 >= c.len();
-                // 以离线为主的桶不给电量值：否则零星读数会被连成一条"其实一直在用"的假曲线
-                let level = if online && !levels.is_empty() {
-                    Some((levels.iter().sum::<u32>() / levels.len() as u32) as u8)
-                } else {
-                    None
-                };
-                let read_ms =
-                    c.iter().map(|p| p.read_ms).sum::<u32>() / c.len().max(1) as u32;
-                Point {
-                    at: c.last().expect("桶非空").at,
-                    level,
-                    wired,
-                    online,
-                    read_ms,
-                }
-            })
-            .collect()
+        let bucket = n.div_ceil(max).max(1);
+        let mut out: Vec<Point> = Vec::with_capacity(max.min(n) + 16);
+        let mut i = 0;
+        while i < n {
+            let state = (points[i].online, points[i].wired);
+            let mut j = i + 1;
+            while j < n && (points[j].online, points[j].wired) == state {
+                j += 1;
+            }
+            let run = &points[i..j];
+            // 段内按桶抽点；段比桶短时整段只出一个点
+            let step = bucket.min(run.len());
+            let mut k = 0;
+            while k < run.len() {
+                let end = (k + step).min(run.len());
+                out.push(aggregate(&run[k..end]));
+                k = end;
+            }
+            i = j;
+        }
+        out
     }
 
     /// 最近 24h 的内存数据。
@@ -205,7 +206,6 @@ impl History {
 
         let mut files: Vec<(NaiveDate, std::path::PathBuf, u64)> = Vec::new();
         let mut total = 0u64;
-        let mut others = 0u64;
 
         for entry in entries.flatten() {
             let path = entry.path();
@@ -220,17 +220,13 @@ impl History {
                 .strip_prefix("history-")
                 .or_else(|| name.strip_prefix("events-"))
             else {
-                others += size;
                 continue;
             };
             let Some(date_str) = rest.strip_suffix(".csv") else {
-                others += size;
                 continue;
             };
             if let Ok(date) = NaiveDate::parse_from_str(date_str, "%Y-%m-%d") {
                 files.push((date, path, size));
-            } else {
-                others += size;
             }
         }
 
@@ -255,7 +251,25 @@ impl History {
                 now_total = now_total.saturating_sub(size);
             }
         }
-        let _ = others;
+    }
+}
+
+/// 一段状态相同的点 → 一个代表点：时间取末点、电量取均值、状态沿用段内状态。
+fn aggregate(c: &[Point]) -> Point {
+    let levels: Vec<u32> = c.iter().filter_map(|p| p.level).map(|v| v as u32).collect();
+    let online = c.first().map(|p| p.online).unwrap_or(false);
+    // 离线段不给电量值：否则零星读数会被连成一条"其实一直在用"的假曲线
+    let level = if online && !levels.is_empty() {
+        Some((levels.iter().sum::<u32>() / levels.len() as u32) as u8)
+    } else {
+        None
+    };
+    Point {
+        at: c.last().map(|p| p.at).expect("段非空"),
+        level,
+        wired: c.first().map(|p| p.wired).unwrap_or(false),
+        online,
+        read_ms: c.iter().map(|p| p.read_ms).sum::<u32>() / c.len().max(1) as u32,
     }
 }
 
@@ -318,5 +332,51 @@ mod tests {
                 false
             )
             .unwrap());
+    }
+
+    /// 审查 P2-15：长跨度降采样不能把"在线 → 离线 → 在线"的断点投票抹掉。
+    #[test]
+    fn downsample_keeps_short_offline_gap() {
+        let base = t(12, 0);
+        let mut pts: Vec<Point> = Vec::new();
+        for i in 0..200 {
+            pts.push(point(base + ChronoDuration::seconds(i * 60), 90, false));
+        }
+        // 单个离线点夹在中间：桶投票会把它吃掉
+        pts.push(Point {
+            at: base + ChronoDuration::seconds(200 * 60),
+            level: None,
+            wired: false,
+            online: false,
+            read_ms: 0,
+        });
+        for i in 0..400 {
+            pts.push(point(
+                base + ChronoDuration::seconds((201 + i) * 60),
+                90,
+                false,
+            ));
+        }
+
+        let out = History::downsample(pts, 20);
+        assert!(
+            out.iter().any(|p| p.level.is_none()),
+            "离线断点必须保留，否则曲线会把断链画成直线"
+        );
+        assert!(out.len() >= 3, "三段状态至少各出一个点");
+        assert!(out.len() <= 40, "仍应显著压缩（实际 {} 点）", out.len());
+    }
+
+    /// 插拔转折同样要留：有线/无线混在一段里会被画成一条线。
+    #[test]
+    fn downsample_keeps_wired_transition() {
+        let base = t(12, 0);
+        let mut pts: Vec<Point> = Vec::new();
+        for i in 0..300 {
+            pts.push(point(base + ChronoDuration::seconds(i * 60), 60, i > 150));
+        }
+        let out = History::downsample(pts, 10);
+        assert!(out.iter().any(|p| p.wired));
+        assert!(out.iter().any(|p| !p.wired));
     }
 }
