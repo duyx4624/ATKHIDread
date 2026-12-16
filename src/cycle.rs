@@ -222,7 +222,6 @@ impl CycleStore {
                 level: v.get("pending_level").and_then(Value::as_u64).unwrap_or(0) as u8,
             });
         }
-
         store
     }
 
