@@ -222,6 +222,42 @@ impl CycleStore {
                 level: v.get("pending_level").and_then(Value::as_u64).unwrap_or(0) as u8,
             });
         }
+
+        // 待重放事务：拔线边沿、待归属在线秒数、充电已入账但尚未开出放电的分钟数。
+        // 0.2.13 之前这些只在内存里，进程在归档失败后退出就会丢掉边沿与分钟数。
+        store.pending_credit_s = v
+            .get("pending_credit_s")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .max(0);
+        store.pending_charge_min = v
+            .get("pending_charge_min")
+            .and_then(Value::as_i64);
+        if let Some(e_at) = ts_field(&v, "pending_edge_at_unix") {
+            store.pending_edge = Some(PendingEdge {
+                at: e_at,
+                level: v
+                    .get("pending_edge_level")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as u8,
+            });
+        }
+        // 状态自相矛盾（已拔线却还留着充电周期或未消费的边沿）：多半是上次在写盘中途退出。
+        // 边沿已经完成收尾时，快照可能是 open 内部写下的：把待归属秒数补给新周期，
+        // 丢弃旧边沿，避免重启后把已经开出的放电周期再替换一次。
+        if store.last_wired == Some(false) {
+            store.charge = None;
+            if store.pending_edge.take().is_some() {
+                if let Some(c) = store.current.as_mut() {
+                    c.online_s += store.pending_credit_s;
+                }
+                store.pending_credit_s = 0;
+            }
+        }
+        // current 已经带着 charge_min 时，残留的待衔接分钟数作废
+        if store.current.is_some() {
+            store.pending_charge_min = None;
+        }
         store
     }
 
@@ -250,6 +286,8 @@ impl CycleStore {
             && self.charge.is_none()
             && self.pending_end.is_none()
             && self.last_wired.is_none()
+            && self.pending_edge.is_none()
+            && self.pending_charge_min.is_none()
         {
             let _ = std::fs::remove_file(cfg.cycle_state_path());
             return Ok(());
@@ -283,6 +321,16 @@ impl CycleStore {
         if let Some(p) = &self.pending_end {
             v["pending_at_unix"] = json!(util::unix(p.at));
             v["pending_level"] = json!(p.level);
+        }
+        if let Some(e) = &self.pending_edge {
+            v["pending_edge_at_unix"] = json!(util::unix(e.at));
+            v["pending_edge_level"] = json!(e.level);
+        }
+        if self.pending_credit_s != 0 {
+            v["pending_credit_s"] = json!(self.pending_credit_s);
+        }
+        if let Some(m) = self.pending_charge_min {
+            v["pending_charge_min"] = json!(m);
         }
         util::write_json_atomic(&cfg.cycle_state_path(), &v)
     }
@@ -407,6 +455,13 @@ impl CycleStore {
         if let Some(p) = prev_seen {
             self.credit_online(p, split.unwrap_or(at), cap);
         }
+        // 失联期间没应答的秒数归边沿之前的周期：必须在结算前入账，
+        // 否则拔线边沿开出新放电后，充电期间的失联会被算到新放电头上
+        if let Some(t) = self.offline_since.take() {
+            if let Some(c) = self.active_mut() {
+                c.offline_s += (at - t).num_seconds().max(0);
+            }
+        }
 
         // ④ 按发生顺序补完遗留边沿：先收尾那段放电，再收尾充电、开出新放电。
         //    任何一步失败都原样留着，本拍不再推进状态。
@@ -419,12 +474,10 @@ impl CycleStore {
                 Err(_) => self.accrue_online(from, at, cap),
             }
         }
-        settled?;
-
-        if let Some(t) = self.offline_since.take() {
-            if let Some(c) = self.active_mut() {
-                c.offline_s += (at - t).num_seconds().max(0);
-            }
+        if let Err(e) = settled {
+            // 边沿和待归属秒数要跟着快照走：此刻进程退出，重启后仍按原值和原时刻重放
+            let _ = self.persist(cfg);
+            return Err(e);
         }
 
         // 结算之后再读一次：补写可能已经把状态推进到"已拔线"
@@ -526,6 +579,10 @@ impl CycleStore {
         } else if self.current.is_some() {
             self.close(cfg, last, None, "unknown_end", "no_reply")?;
         }
+        if self.dirty {
+            self.persist(cfg)?;
+            self.dirty = false;
+        }
         Ok(())
     }
 
@@ -576,16 +633,27 @@ impl CycleStore {
     /// 第 1 步没完成时绝不做第 2 步，否则新开出来的放电周期会被当成"旧的"
     /// 再收尾一次。任何一步写失败都原样留着，由调用方下一拍重试。
     fn settle_pending(&mut self, cfg: &Config, at: DateTime<Local>, grace_s: i64) -> Result<()> {
+        let mut consumed = false;
         if let Some(p) = self.pending_end.clone() {
             if (at - p.at).num_seconds() >= grace_s {
                 self.close(cfg, p.at, Some(p.level), "", "plugged_in")?;
                 self.pending_end = None;
+                consumed = true;
             }
         }
         if let Some(e) = self.pending_edge {
             if self.pending_end.is_none() {
                 self.finish_unplug(cfg, e.at, e.level)?;
                 self.pending_edge = None;
+                consumed = true;
+            }
+        }
+        if consumed {
+            // close/open 内部落盘时这些待办字段还在内存里；立刻补写一份干净快照。
+            // 失败不算归档失败，留给下一拍 dirty 重试，避免把已经完成的事务再推进一次。
+            self.dirty = true;
+            if self.persist(cfg).is_ok() {
+                self.dirty = false;
             }
         }
         Ok(())
@@ -1769,5 +1837,96 @@ mod tests {
             s.current_json(t(13, 0), Some(80)).is_null(),
             "已归档的周期不该被恢复"
         );
+    }
+
+    /// 充电中失联、恢复时已拔线：失联秒数必须记在边沿前的充电周期上，
+    /// 不能算到刚开出来的放电周期头上。
+    #[test]
+    fn offline_seconds_credit_pre_edge_charge() {
+        let c = cfg("offline-edge-credit");
+        let mut s = CycleStore::load(&c);
+        s.on_sample(&c, t(9, 0), 30, true).unwrap();
+        s.on_sample(&c, t(9, 10), 60, true).unwrap();
+        s.on_offline(&c, t(9, 20)).unwrap(); // 9:20 起设备不应答
+        s.on_sample(&c, t(9, 25), 60, false).unwrap(); // 恢复时观测到拔线
+
+        let charge = rows(&c, "charge");
+        assert_eq!(charge.len(), 1);
+        assert_eq!(charge[0][8], "300", "失联 5 分钟应记在充电周期上");
+        let cur = s.current_json(t(9, 26), Some(60));
+        assert_eq!(cur["offline_s"], 0, "新放电周期不该背充电期间的失联");
+    }
+
+    /// 拔线归档失败后进程退出：待重放的边沿与待归属在线秒数要随快照恢复，
+    /// 重启后按首次观测到的时间和电量收尾，不能漂到重启那一拍。
+    #[test]
+    fn failed_unplug_replays_edge_after_restart() {
+        let mut c = cfg("restart-edge");
+        c.tick_s = 300;
+        let mut s = CycleStore::load(&c);
+        s.on_sample(&c, t(9, 0), 100, true).unwrap();
+        s.on_sample(&c, t(9, 5), 100, true).unwrap();
+
+        let path = c.cycles_path();
+        std::fs::remove_file(&path).ok();
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(s.on_sample(&c, t(9, 10), 93, false).is_err());
+        assert!(s.on_sample(&c, t(9, 15), 93, false).is_err());
+        std::fs::remove_dir_all(&path).unwrap();
+
+        // 模拟进程在归档恢复前退出：从状态文件重新装载
+        let mut s2 = CycleStore::load(&c);
+        s2.on_sample(&c, t(9, 20), 91, false).unwrap();
+
+        let charge = rows(&c, "charge");
+        assert_eq!(charge.len(), 1, "充电周期要补上且只写一条");
+        assert_eq!(
+            charge[0][4],
+            util::rfc3339(t(9, 10)),
+            "终点应是首次观测到的拔线时刻"
+        );
+        assert_eq!(charge[0][6], "93", "终点电量用首次拔线的读数");
+        let cur = s2.current_json(t(9, 21), Some(91));
+        assert_eq!(cur["start_at"], util::rfc3339(t(9, 10)));
+        assert_eq!(cur["start_level"], 93);
+        assert_eq!(
+            cur["online_text"], "10m",
+            "9:10→9:20 的在线时间跨两次失败与一次重启也要完整归给新放电"
+        );
+    }
+
+    /// 充电行已经入账、快照也写下了待衔接分钟数，但进程在开出放电周期前退出：
+    /// 重启后重放边沿，放电周期要带上原 charge_min 与待归属秒数，且充电行不重复。
+    #[test]
+    fn restart_after_charge_row_keeps_charge_min() {
+        let c = cfg("restart-charge-min");
+        util::append_line(
+            &c.cycles_path(),
+            "1,x,0,20,y,0,60,60,60,0,partial,unplugged,0,charge",
+        )
+        .unwrap();
+        util::write_json_atomic(
+            &c.cycle_state_path(),
+            &json!({
+                "last_seen_unix": util::unix(t(10, 0)),
+                "last_wired": true,
+                "last_unwired_level": 93,
+                "pending_edge_at_unix": util::unix(t(10, 0)),
+                "pending_edge_level": 93,
+                "pending_charge_min": 60,
+                "pending_credit_s": 300,
+            }),
+        )
+        .unwrap();
+
+        let mut s = CycleStore::load(&c);
+        s.on_sample(&c, t(10, 5), 93, false).unwrap();
+
+        assert_eq!(rows(&c, "charge").len(), 1, "充电行不能二次入账");
+        let cur = s.current_json(t(10, 6), Some(93));
+        assert_eq!(cur["start_at"], util::rfc3339(t(10, 0)));
+        assert_eq!(cur["start_level"], 93);
+        assert_eq!(s.current.as_ref().unwrap().charge_min, 60);
+        assert_eq!(cur["online_text"], "5m", "待归属的 300 秒要补给新周期");
     }
 }
