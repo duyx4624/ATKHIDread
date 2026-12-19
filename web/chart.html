@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>hidread 电量</title>
+<link rel="stylesheet" href="/chart.css">
+
+</head>
+<body>
+<p><a href="/">← 返回设置</a></p>
+<h2 style="font-size:15px;font-weight:500;margin:0 0 4px">最近 {hours} 小时电量</h2>
+<div class="legend">实线＝无线（放电）；虚线＝有线（读数虚高，不可当真）</div>
+<canvas data-hours="{hours}" id="c"></canvas>
+<script src="/chart.js"></script>
+
+</body>
+</html>

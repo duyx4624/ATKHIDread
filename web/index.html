@@ -1,0 +1,118 @@
+<!doctype html><html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>hidread 设置</title>
+<link rel="stylesheet" href="/index.css">
+</head><body><div class="wrap">
+<header><h1>hidread <small class="ver">v{{VER}}</small></h1><span id="badge" class="badge">连接中…</span></header>
+
+<section class="cards">
+  <div class="card"><div class="k">电量</div><div class="v"><span id="level">--</span><small>%</small></div>
+    <div class="bar"><i id="bar"></i></div><div class="s" id="bstate">--</div></div>
+  <div class="card"><div class="k">模式</div><div class="v" id="mode" style="font-size:20px">--</div><div class="s" id="dev">--</div></div>
+  <div class="card"><div class="k">本次在线</div><div class="v" id="uptime" style="font-size:20px">--</div><div class="s" id="since">--</div></div>
+  <div class="card"><div class="k" id="cycle-k">放电周期</div><div class="v" id="cycle" style="font-size:20px">--</div><div class="s" id="cyc">--</div></div>
+</section>
+
+<section class="panels">
+  <div class="panel week" data-zoom="week">
+    <div class="ph"><span>使用时段 · 本周（时间轴按近 30 天活跃区间自动裁剪）</span><a class="more" href="#" data-zoom="week">双击放大</a></div>
+    <canvas id="week-thumb"></canvas>
+    <div class="heat-sum" id="week-sum"></div>
+  </div>
+  <div class="panel" data-zoom="curve">
+    <div class="ph"><span>电量曲线 · 预览 1 天</span><a class="more" href="#" data-zoom="curve">双击放大</a></div>
+    <canvas id="curve-thumb"></canvas>
+  </div>
+  <div class="panel" data-zoom="daily">
+    <div class="ph"><span>每日使用</span><a class="more" href="#" data-zoom="daily">双击放大</a></div>
+    <table class="mini"><thead><tr><th>日期</th><th>在线</th><th>首次</th><th>末次</th></tr></thead>
+      <tbody id="daily-body"><tr><td colspan="4" style="color:#8b98a5">加载中…</td></tr></tbody></table>
+  </div>
+  <div class="panel cycles">
+    <div class="ph"><span>周期记录 · 最近 10 个（放电 / 充电）</span><a class="more" href="#" data-zoom="cycles">查看全部</a></div>
+    <div class="cyc-wrap"><table class="mini">
+      <thead><tr><th>类型</th><th>开始</th><th>结束</th><th>时长</th><th>在线</th><th>电量</th><th>质量</th></tr></thead>
+      <tbody id="cycle-body"><tr><td colspan="7" style="color:#8b98a5">加载中…</td></tr></tbody>
+    </table></div>
+    <div class="heat-sum" id="cycle-sum"></div>
+  </div>
+</section>
+
+<details class="fold" id="fold">
+  <summary>设置<span class="sub">采集 · 记录 · 周期 · 服务</span></summary>
+<form id="f">
+  <fieldset><legend>采集</legend><div class="grid">
+    <label>采样节拍（秒）<input type="number" data-key="tick_s" min="5" max="3600">
+      <span class="hint">越小越灵敏；实际间隔带 ±10% 抖动，避免与休眠档位锁相</span></label>
+    <label>鼠标休眠档位
+      <select data-key="sleep_s">
+        <option value="30">30 秒</option>
+        <option value="60">1 分钟</option>
+        <option value="120">2 分钟</option>
+        <option value="180">3 分钟</option>
+        <option value="300">5 分钟</option>
+        <option value="1200">20 分钟</option>
+        <option value="1500">25 分钟</option>
+        <option value="1800">30 分钟</option>
+      </select>
+      <span class="hint">与驱动里设置一致；判离线时长由它决定，改节拍不会缩短</span></label>
+    <label>判离线失败次数（下限）<input type="number" data-key="offline_after_fails" min="2" max="10">
+      <span class="hint" id="offline-hint">与静默阈值同时满足才判离线；调大只会更慢</span></label>
+  </div></fieldset>
+
+  <fieldset><legend>记录</legend><div class="grid">
+    <label>历史基线间隔（秒）<input type="number" data-key="history_interval_s" min="10" max="86400">
+      <span class="hint">数值变化时会立即补点</span></label>
+    <label>数据上限（MB）<input type="number" data-key="data_max_mb" min="16" max="10240">
+      <span class="hint">超过上限时从最旧的曲线/事件文件开始清理，最近 7 天始终保留</span></label>
+  </div></fieldset>
+
+  <fieldset><legend>周期记录</legend><div class="grid">
+    <label>满电出发阈值（%）<input type="number" data-key="cycle_full_level" min="1" max="100">
+      <span class="hint">拔线时达到此值记「满电出发」，充电周期拔线时达到此值记「已充满」；只影响标注，不决定周期是否成立</span></label>
+    <label>插拔防抖（分钟）<input type="number" data-key="cycle_debounce_min" min="0" max="120">
+      <span class="hint">插线后短于此间隔又拔线视为手抖；整段周期短于此值直接丢弃，避免连续插拔污染记录</span></label>
+    <label>长时间失联（小时）<input type="number" data-key="cycle_dead_hours" min="1" max="720">
+      <span class="hint">超过阈值后放电标为观测不完整，恢复无线时电量回升至少 10 个百分点则另起周期。充电按最后观测收尾。</span></label>
+  </div></fieldset>
+
+  <fieldset><legend>服务</legend><div class="grid">
+    <label>监听地址<input type="text" data-key="bind" placeholder="127.0.0.1"></label>
+    <label>端口<input type="number" data-key="port" min="1" max="65535"></label>
+    <label>数据目录<input type="text" data-key="data_dir">
+      <span class="hint">相对路径基于程序所在目录</span>
+      <span class="hint" id="dd-effective"></span></label>
+    <label class="check"><input type="checkbox" data-key="tray"> 显示托盘图标</label>
+    <label class="check"><input type="checkbox" data-key="autostart"> 开机自启（登录时静默启动）</label>
+  </div></fieldset>
+
+  <details><summary>高级（HID 匹配与超时）</summary><div class="grid">
+    <label>VID<input type="text" data-key="vid"></label>
+    <label>PID 列表<input type="text" data-key="pids">
+      <span class="hint">逗号分隔，无线,有线</span></label>
+    <label>UsagePage<input type="text" data-key="usage_page"></label>
+    <label>单次读超时（ms）<input type="number" data-key="read_timeout_ms" min="10" max="5000"></label>
+    <label>单轮预算（ms）<input type="number" data-key="read_deadline_ms" min="50" max="10000"></label>
+    <label>重试次数<input type="number" data-key="retries" min="1" max="10"></label>
+  </div></details>
+
+  <div class="actions">
+    <button type="submit" id="save">保存并重启</button>
+    <span class="msg" id="msg">保存后服务会自动重启，约 1 秒</span>
+  </div>
+</form>
+</details>
+
+<footer>
+  <a href="/chart?hours=24">电量曲线</a>
+  <a href="/daily?days=14">每日表</a>
+  <a href="/cycles">周期记录</a>
+  <a href="/daily.csv?days=14">导出每日 CSV</a>
+  <a href="/history.csv?days=7">导出历史 CSV</a>
+  <a href="/raw">原始帧</a>
+</footer>
+</div>
+<div id="modal"><div class="modal-box"><h3><span id="modal-title"></span><button id="modal-close" title="关闭">×</button></h3><div id="modal-body"></div></div></div>
+<div id="toast"></div>
+<script src="/index.js"></script>
+</body></html>

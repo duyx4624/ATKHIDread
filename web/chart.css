@@ -1,0 +1,4 @@
+body{font:13px/1.5 system-ui,sans-serif;margin:24px;color:#111;background:#fff}
+canvas{width:100%;height:320px;border:1px solid #dde3ea;border-radius:8px}
+.legend{color:#5b6b7c;margin:8px 0}
+a{color:#185fa5;text-decoration:none}
