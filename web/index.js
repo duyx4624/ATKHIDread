@@ -45,10 +45,58 @@ function refreshOfflineHint(){
   const k=e.target&&e.target.dataset&&e.target.dataset.key;
   if(k==='tick_s'||k==='sleep_s'||k==='offline_after_fails')refreshOfflineHint();
 }));
+let insights, batteryStatus;
+function renderEstimate(){
+  const info=insights, b=batteryStatus;
+  const left=$('remaining'), detail=$('estimate-detail'), rate=$('drain-rate');
+  detail.textContent=rate.textContent='';
+  if(!info){
+    left.textContent=info===null?'周期记录读取失败':'计算中…';
+    return;
+  }
+  if(!info.full_h){
+    left.textContent='还需 '+(3-info.samples)+' 个有效周期';
+    detail.textContent='每次无线使用至少 1 小时，电量下降至少 20 个百分点。';
+    return;
+  }
+  rate.textContent='折算满电 '+info.full_h.toFixed(1)+' 小时 · 每小时耗电 '+(100/info.full_h).toFixed(2)+'%';
+  if(!b || b.stale || b.link?.state!=='online' || b.battery?.level==null){
+    left.textContent='等待最新无线读数';
+  }else if(b.battery.wired){
+    left.textContent='拔线后估算';
+  }else{
+    const hours=info.full_h*b.battery.level/100;
+    left.textContent='约 '+hours.toFixed(1)+' 小时';
+    detail.textContent=info.daily_h
+      ? '按日均 '+info.daily_h.toFixed(1)+' 小时，约可用 '+(hours/info.daily_h).toFixed(1)+' 天'
+      : '积累完整使用日后可估算天数';
+  }
+}
+function renderInsights(info){
+  insights=info;
+  renderEstimate();
+  $('sample-count').textContent=info?info.samples+' 个有效周期':'';
+  const trend=info?.trend;
+  $('health-bars').hidden=!trend;
+  if(!trend){
+    $('health-change').textContent=info?'还需 '+(6-info.samples)+' 个有效周期':'暂无数据';
+    return;
+  }
+  const change=trend.change_pct;
+  $('health-change').textContent=Math.abs(change)<0.05?'与早期持平':
+    (change>0?'较早期增加 ':'较早期减少 ')+Math.abs(change).toFixed(1)+'%';
+  for(const key of ['early','recent']){
+    const hours=trend[key+'_h'];
+    $(key+'-hours').textContent=hours.toFixed(1)+' h';
+    $(key+'-bar').style.width=100*hours/Math.max(trend.early_h,trend.recent_h)+'%';
+  }
+}
 async function loadStatus(){
   try{
     const r=await fetch('/battery',{cache:'no-store'});
     const b=await r.json();
+    batteryStatus=b;
+    renderEstimate();
     const lv=b.battery&&b.battery.level;
     $('level').textContent=lv==null?'--':lv;
     $('bar').style.width=(lv||0)+'%';
@@ -95,7 +143,7 @@ async function loadStatus(){
       $('cyc').textContent=(b.battery&&b.battery.wired)?'已插线，等采样确认':'当前无进行中周期';
       $('cyc').title='';
     }
-  }catch(e){ $('badge').className='badge off'; $('badge').textContent='服务不可达'; }
+  }catch(e){ batteryStatus=null; renderEstimate(); $('badge').className='badge off'; $('badge').textContent='服务不可达'; }
 }
 $('f').addEventListener('submit',async e=>{
   e.preventDefault();
@@ -671,6 +719,7 @@ async function loadPanels(){
       // 单独兜底：周期接口挂了不该让曲线和时段一起白屏
       fetch('/cycles?limit=100',{cache:'no-store'}).then(r=>r.json()).catch(()=>null)
     ]);
+    renderInsights(cy?.insights ?? null);
     const dailyCache=d.days.slice().reverse();
     drawCurve($('curve-thumb'),h.points,false);
     renderDaily($('daily-body'),dailyCache,false);

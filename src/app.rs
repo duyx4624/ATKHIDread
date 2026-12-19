@@ -766,9 +766,9 @@ impl App {
 
     pub fn cycles_json(&self, limit: usize) -> Value {
         let now = Local::now();
-        let (level, cycles) = {
+        let (level, cycles, sessions) = {
             let g = self.inner.lock().unwrap();
-            (g.snapshot.level, g.cycles.clone())
+            (g.snapshot.level, g.cycles.clone(), g.sessions.clone())
         };
         // 列表与统计共用一次读盘：以前是各读一遍 cycles.csv
         let rows = util::read_rows(&self.cfg.cycles_path());
@@ -777,6 +777,7 @@ impl App {
             "charge": cycles.charge_json(now),
             "history": CycleStore::history_from(&rows, limit),
             "stats": CycleStore::stats_from(&rows),
+            "insights": crate::insights::summarize(&rows, sessions.mean_daily_hours(&self.cfg, now)),
         })
     }
 }

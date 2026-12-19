@@ -280,6 +280,25 @@ impl SessionStore {
         v
     }
 
+    /// 排除首次启动当天和今天，保留中间未使用的整天，至少观察三个完整业务日。
+    pub fn mean_daily_hours(&self, cfg: &Config, now: DateTime<Local>) -> Option<f64> {
+        let all = self.all(cfg);
+        let first = all.iter().map(|s| s.wake_at).min()?;
+        let today = business_today(now);
+        let days = (today - business_today(first)).num_days().saturating_sub(1).min(14);
+        if days < 3 {
+            return None;
+        }
+        let from = business_day_start(today - ChronoDuration::days(days))?;
+        let to = business_day_start(today)?;
+        let seconds: i64 = all.iter().map(|s| {
+            let start = s.wake_at.timestamp().max(from);
+            let end = s.sleep_at.unwrap_or(now).timestamp().min(to);
+            (end - start).max(0)
+        }).sum();
+        (seconds > 0).then_some(seconds as f64 / 3600.0 / days as f64)
+    }
+
     pub fn current(&self) -> Option<&Session> {
         self.open.as_ref()
     }
@@ -1080,6 +1099,19 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0][6], "service_stop");
         assert!(!c.session_state_path().exists(), "归档成功后才清快照");
+    }
+
+    #[test]
+    fn daily_mean_excludes_partial_days_and_includes_idle_days() {
+        let c = cfg("daily-mean");
+        let d = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
+        let day = |n| d + ChronoDuration::days(n);
+        append_session(&c, 1, at(d, 9, 0), at(d, 10, 0), "no_reply");
+        append_session(&c, 2, at(day(1), 3, 0), at(day(1), 10, 0), "no_reply");
+        append_session(&c, 3, at(day(4), 4, 0), at(day(4), 9, 0), "no_reply");
+        let s = SessionStore::load(&c);
+        assert_eq!(s.mean_daily_hours(&c, at(day(4), 3, 0)), None);
+        assert_eq!(s.mean_daily_hours(&c, at(day(4), 10, 0)), Some(2.0));
     }
 
     #[test]

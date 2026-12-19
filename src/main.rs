@@ -9,6 +9,7 @@ mod cycle;
 mod hid;
 mod history;
 mod http;
+mod insights;
 mod session;
 mod notice;
 mod tray;

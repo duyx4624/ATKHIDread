@@ -28,6 +28,26 @@
     <table class="mini"><thead><tr><th>日期</th><th>在线</th><th>首次</th><th>末次</th></tr></thead>
       <tbody id="daily-body"><tr><td colspan="4" style="color:#8b98a5">加载中…</td></tr></tbody></table>
   </div>
+  <section class="panel insights" aria-label="续航分析">
+    <div>
+      <div class="ph">预计剩余续航 <span id="sample-count"></span></div>
+      <strong id="remaining">计算中…</strong>
+      <div id="estimate-detail"></div>
+      <div id="drain-rate"></div>
+    </div>
+    <div>
+      <div class="ph">电池健康趋势 · 折算满电在线时长</div>
+      <strong id="health-change">计算中…</strong>
+      <div id="health-bars" hidden>
+        <div class="compare">最早 3 次 <span><i id="early-bar"></i></span><b id="early-hours"></b></div>
+        <div class="compare">最近 3 次 <span><i id="recent-bar"></i></span><b id="recent-hours"></b></div>
+      </div>
+    </div>
+    <details><summary>估算方法</summary>
+      仅采用在线至少 1 小时、掉电至少 20 个百分点且起止明确的放电周期。取最近 3 至 5 次折算满电时长的中位数，按当前无线电量估算到 0% 的剩余在线时间。
+      天数按最近最多 14 个完整业务日的日均在线时长换算，至少需要 3 天。趋势对比最早和最近各 3 次的中位数。回报率和使用习惯也会影响结果，无法据此测得实际电池容量。
+    </details>
+  </section>
   <div class="panel cycles">
     <div class="ph"><span>周期记录 · 最近 10 个（放电 / 充电）</span><a class="more" href="#" data-zoom="cycles">查看全部</a></div>
     <div class="cyc-wrap"><table class="mini">
