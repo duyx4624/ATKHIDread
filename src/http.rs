@@ -756,8 +756,8 @@ footer a{color:var(--accent);text-decoration:none;margin-right:10px}
       <span class="hint">拔线时达到此值记「满电出发」，充电周期拔线时达到此值记「已充满」；只影响标注，不决定周期是否成立</span></label>
     <label>插拔防抖（分钟）<input type="number" data-key="cycle_debounce_min" min="0" max="120">
       <span class="hint">插线后短于此间隔又拔线视为手抖；整段周期短于此值直接丢弃，避免连续插拔污染记录</span></label>
-    <label>周期超时（小时）<input type="number" data-key="cycle_dead_hours" min="1" max="720">
-      <span class="hint">周期内超过这么久没有数据就作废（记 unknown_end），避免把跨天的间隔算成一个周期</span></label>
+    <label>长时间失联（小时）<input type="number" data-key="cycle_dead_hours" min="1" max="720">
+      <span class="hint">超过阈值后放电标为观测不完整，恢复无线时电量回升至少 10 个百分点则另起周期。充电按最后观测收尾。</span></label>
   </div></fieldset>
 
   <fieldset><legend>服务</legend><div class="grid">
@@ -865,7 +865,7 @@ async function loadStatus(){
     if(b.link&&b.link.state==='online'){badge.className='badge on';badge.textContent='在线';}
     else{badge.className='badge off';badge.textContent='离线';}
     const cy=b.cycle, ch=b.charge;
-    const q={charged:'满电出发',partial:'未充满',estimated:'起点未观测',unknown_end:'结束未知',full:'已充满',charging:'充电中'};
+    const q={charged:'满电出发',partial:'未充满',estimated:'起点未观测',incomplete:'观测不完整',unknown_end:'结束未知',full:'已充满',charging:'充电中'};
     const cycTitle=(obj)=>{
       const from=new Date(obj.start_at);
       return '质量：'+(q[obj.quality]||obj.quality)
@@ -1428,7 +1428,7 @@ function renderDaily(tbody,days,full){
 }
 function fmtDur(s){s=Math.round(s);let h=Math.floor(s/3600),m=Math.round((s%3600)/60);if(m===60){h++;m=0;}return h?h+'h'+String(m).padStart(2,'0')+'m':m+'m';}
 // 周期记录：放电 / 充电混排，接口已按结束时间倒序
-const QL={charged:'满电出发',partial:'未充满',estimated:'起点估算',unknown_end:'结束未知',full:'已充满',charging:'充电中',backfill:'历史回填'};
+const QL={charged:'满电出发',partial:'未充满',estimated:'起点估算',incomplete:'观测不完整',unknown_end:'结束未知',full:'已充满',charging:'充电中',backfill:'历史回填'};
 function fmtMDT(iso){
   if(!iso)return '--';
   const d=new Date(iso);

@@ -1,7 +1,7 @@
 //! 周期记录：放电周期（拔线 → 再插线）与充电周期（插线 → 再拔线）。
 //!
-//! 两者都只认插拔线，不认电量：电量见底时放电周期仍在进行，插着线时充电周期
-//! 也一直在走。防抖（`cycle_debounce_min`）对两个方向都生效：
+//! 正常采样只认插拔线，长期失联后才检查无线电量是否明显回升。
+//! 防抖（`cycle_debounce_min`）对两个方向都生效：
 //! - 插线后不足 N 分钟又拔线 → 判为手抖，撤销这次插线，放电周期继续计时，
 //!   未满窗口的充电周期一并丢弃；
 //! - 整段周期不足 N 分钟 → 判为误插拔，直接丢弃，不写 CSV。
@@ -80,6 +80,9 @@ struct PendingEnd {
 /// 落盘，任何一次重启（换 exe、重启电脑）都会把上次跳变之后的在线时长清零。
 /// 每 5 分钟写一次几十字节的状态，换来"重启最多丢 5 分钟"。
 const PERSIST_EVERY_S: i64 = 300;
+
+// 只比较无线读数，留出电压回弹的余量。
+const RECHARGE_RISE: u8 = 10;
 
 #[derive(Clone)]
 pub struct CycleStore {
@@ -405,15 +408,41 @@ impl CycleStore {
         level: u8,
         wired: bool,
     ) -> Result<()> {
-        // last_online 是"上次设备应答"，不是"时长计到哪"。归档失败不代表设备
-        // 失联，二者必须分开记：前者决定这一拍的间隔有多长，后者由
-        // `pending_credit_s` 负责，等新周期开出来再补。
-        let prev_seen = self.last_online;
+        // 恢复首拍也检查失联，覆盖关机、睡眠期间没有失败采样的情况。
+        let gap = self.long_gap(cfg, at);
+        if let Some(last) = gap {
+            self.on_offline(cfg, at)?;
+            if let Some(c) = self.current.as_mut().filter(|_| self.pending_end.is_none()) {
+                let rise = self.last_unwired_level.map(|v| level.saturating_sub(v));
+                if !wired && rise.is_some_and(|v| v >= RECHARGE_RISE) {
+                    self.close(cfg, last, None, "unknown_end", "possible_recharge")?;
+                } else {
+                    c.offline_s += (at - last).num_seconds();
+                }
+            }
+            self.offline_since = None;
+            self.dirty = true;
+        }
+        // 兼容旧版超时归档后只剩 last_wired 的快照。
+        if self.current.is_none()
+            && self.charge.is_none()
+            && self.pending_edge.is_none()
+            && self.pending_end.is_none()
+        {
+            self.last_wired = None;
+            self.last_unwired_level = None;
+            self.pending_charge_min = None;
+        }
+
+        // 长失联不计在线，即便 tick 很大、两拍上限超过失联阈值。
+        let prev_seen = self.last_online.filter(|_| gap.is_none());
         self.last_online = Some(at);
 
         // 只认无线模式下的读数：插线瞬间设备切到有线，端电压把读数抬高
         // （实测 10% → 40%），拿它当放电终点或充电起点会多出一截假电量
-        if !wired {
+        if !wired && self.last_unwired_level != Some(level) {
+            // 下次启动要用它判断是否中途充电，不能等定时快照。
+            self.dirty = true;
             self.last_unwired_level = Some(level);
         }
 
@@ -549,7 +578,13 @@ impl CycleStore {
         Ok(())
     }
 
-    /// 无响应时调用：长时间失联则收尾。
+    /// 成功和失败采样共用同一失联阈值。
+    fn long_gap(&self, cfg: &Config, at: DateTime<Local>) -> Option<DateTime<Local>> {
+        self.last_online.filter(|last| {
+            (at - *last).num_seconds() > cfg.cycle_dead_hours as i64 * 3600
+        })
+    }
+
     pub fn on_offline(&mut self, cfg: &Config, at: DateTime<Local>) -> Result<()> {
         if self.offline_since.is_none() {
             self.offline_since = Some(at);
@@ -566,23 +601,19 @@ impl CycleStore {
             return Ok(());
         }
 
-        let dead_s = cfg.cycle_dead_hours as i64 * 3600;
-        let Some(last) = self.last_online else {
+        let Some(last) = self.long_gap(cfg, at) else {
             return Ok(());
         };
-        if (at - last).num_seconds() <= dead_s {
-            return Ok(());
-        }
-
         if self.charge.is_some() {
-            // 插着线却长时间没应答：多半是被收起来/关机了，结束时间只能取最后应答。
-            // 这里没有"紧随其后的放电周期"，分钟数必须清掉，否则会被后面某次
-            // 拔线当成自己的充电时长带走。
-            let res = self.close_charge(cfg, last, None, "unknown_end", "no_reply");
+            self.close_charge(cfg, last, None, "unknown_end", "no_reply")?;
             self.pending_charge_min = None;
-            res?;
-        } else if self.current.is_some() {
-            self.close(cfg, last, None, "unknown_end", "no_reply")?;
+            self.dirty = true;
+        } else if let Some(c) = self.current.as_mut() {
+            // 放电周期允许跨周末。只标记一次，等恢复时再判断是否中途充过电。
+            if c.quality != "incomplete" {
+                c.quality = "incomplete".into();
+                self.dirty = true;
+            }
         }
         if self.dirty {
             self.persist(cfg)?;
@@ -798,7 +829,7 @@ impl CycleStore {
         // 行已经进账：先把分钟数记下来。接下来如果 persist 失败，重试时
         // `charge` 已是 None，靠这个值才能把时长传给放电周期。
         let minutes = (duration / 60).max(0);
-        self.pending_charge_min = Some(minutes);
+        self.pending_charge_min = end_level.map(|_| minutes);
         // 终态要立刻落盘：失联收尾这条路径以前不写状态，重启后旧快照会把
         // 已经入账的充电周期再恢复一次
         self.persist(cfg)?;
@@ -1239,20 +1270,79 @@ mod tests {
     }
 
     #[test]
-    fn long_offline_closes_as_unknown_end() {
-        let c = cfg("offline");
+    fn unreadable_ledger_stops_recovery() {
+        let c = cfg("unreadable");
+        std::fs::write(c.cycles_path(), [0xff]).unwrap();
+        assert!(CycleStore::try_load(&c).is_err());
+    }
+
+    #[test]
+    fn long_gap_keeps_discharge_across_sleep_and_restart() {
+        for mode in ["offline", "restart", "suspend"] {
+            let c = cfg(mode);
+            let mut s = CycleStore::load(&c);
+            s.on_sample(&c, t(9, 0), 100, true).unwrap();
+            s.on_sample(&c, t(10, 0), 100, false).unwrap();
+            s.on_sample(&c, t(11, 0), 85, false).unwrap();
+            let id = s.current.as_ref().unwrap().id;
+            let back = t(11, 0) + ChronoDuration::hours(25);
+            if mode == "offline" {
+                s.on_offline(&c, back).unwrap();
+                s.on_offline(&c, back).unwrap();
+            }
+            if mode != "suspend" {
+                s = CycleStore::load(&c);
+            }
+            s.on_sample(&c, back, 94, false).unwrap();
+            let cur = s.current.as_ref().unwrap();
+            assert_eq!(cur.id, id);
+            assert_eq!(cur.quality, "incomplete");
+            assert_eq!(cur.offline_s, 25 * 3600);
+            assert_eq!(cur.online_s, 0);
+            assert!(rows(&c, "discharge").is_empty());
+            s.on_sample(&c, back + ChronoDuration::minutes(1), 97, true).unwrap();
+            s.on_sample(&c, back + ChronoDuration::minutes(7), 98, true).unwrap();
+            assert_eq!(rows(&c, "discharge")[0][10], "incomplete");
+            assert!(CycleStore::stats(&c).is_null());
+        }
+    }
+
+    #[test]
+    fn long_gap_never_counts_as_online_with_slow_polling() {
+        let mut c = cfg("slow-gap");
+        c.tick_s = 3600;
+        c.cycle_dead_hours = 1;
         let mut s = CycleStore::load(&c);
-        s.on_sample(&c, t(9, 0), 100, true).unwrap();
-        s.on_sample(&c, t(10, 0), 100, false).unwrap(); // 开周期
-        s.on_sample(&c, t(11, 0), 95, false).unwrap(); // 还在用
+        s.on_sample(&c, t(9, 0), 60, false).unwrap();
+        s.on_sample(&c, t(10, 5), 60, false).unwrap();
+        let cur = s.current.unwrap();
+        assert_eq!(cur.online_s, 0);
+        assert_eq!(cur.offline_s, 3900);
+    }
 
-        // 设备再也不回来：失联超过 cycle_dead_hours 必须收尾，不能变僵尸
-        s.on_offline(&c, t(11, 0) + ChronoDuration::hours(25))
-            .unwrap();
+    #[test]
+    fn legacy_closed_state_starts_estimated_discharge() {
+        let c = cfg("legacy-closed");
+        util::write_json_atomic(&c.cycle_state_path(), &json!({
+            "last_wired": false, "last_unwired_level": 85,
+            "last_seen_unix": util::unix(t(9, 0)),
+        })).unwrap();
+        let mut s = CycleStore::load(&c);
+        s.on_sample(&c, t(10, 0), 80, false).unwrap();
+        assert_eq!(s.current.unwrap().quality, "estimated");
+    }
 
-        let discharge = rows(&c, "discharge");
-        assert_eq!(discharge.len(), 1);
-        assert_eq!(discharge[0][10], "unknown_end");
+    #[test]
+    fn long_gap_restarts_wired_tracking() {
+        let c = cfg("return-wired");
+        let mut s = CycleStore::load(&c);
+        s.on_sample(&c, t(9, 0), 30, true).unwrap();
+        s.on_sample(&c, t(9, 30), 55, true).unwrap();
+        let back = t(9, 30) + ChronoDuration::hours(25);
+        let mut s = CycleStore::load(&c);
+        s.on_sample(&c, back, 100, true).unwrap();
+        assert_eq!(rows(&c, "charge")[0][10], "unknown_end");
+        assert_eq!(s.charge.unwrap().start_at, back);
     }
 
     #[test]
@@ -1325,7 +1415,7 @@ mod tests {
         s.on_sample(&c, t(10, 0), 100, true).unwrap();
         s.on_sample(&c, t(10, 0), 100, false).unwrap(); // 开周期
 
-        // 连续 30s 采样跨过 5 分钟落盘点：内存 390s，盘上 300s
+        // 30s 时电量变化立即落盘，之后 5 分钟再落盘：内存 390s，盘上 330s
         for i in 1..=13 {
             s.on_sample(&c, t(10, 0) + ChronoDuration::seconds(30 * i), 99, false)
                 .unwrap();
@@ -1339,7 +1429,7 @@ mod tests {
         let s2 = CycleStore::load(&c);
         assert_eq!(
             s2.current_json(t(10, 7), Some(99))["online_s"],
-            300,
+            330,
             "重启后至少要保住最后一次落盘的在线时长，不能归零"
         );
     }
@@ -1370,14 +1460,19 @@ mod tests {
     }
 
     #[test]
-    fn unknown_end_leaves_end_level_blank() {
+    fn long_gap_with_recharge_leaves_end_level_blank() {
         let c = cfg("blank-end");
         let mut s = CycleStore::load(&c);
-        s.on_sample(&c, t(9, 0), 100, true).unwrap();
-        s.on_sample(&c, t(10, 0), 100, false).unwrap();
-        s.on_sample(&c, t(11, 0), 95, false).unwrap();
-        s.on_offline(&c, t(11, 0) + ChronoDuration::hours(25))
-            .unwrap();
+        s.on_sample(&c, t(10, 0), 70, false).unwrap();
+        s.on_sample(&c, t(11, 0), 65, false).unwrap();
+        let back = t(11, 0) + ChronoDuration::hours(25);
+        s.on_offline(&c, back).unwrap();
+        let mut s = CycleStore::load(&c);
+        s.on_sample(&c, back, 75, false).unwrap();
+        let cur = s.current.as_ref().unwrap();
+        assert_eq!(cur.start_at, back);
+        assert_eq!(cur.quality, "estimated");
+        assert_eq!(cur.offline_s, 0);
 
         let discharge = rows(&c, "discharge");
         assert_eq!(
