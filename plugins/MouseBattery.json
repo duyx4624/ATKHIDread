@@ -49,7 +49,7 @@
     {
       "key": "main",
       "label": "鼠标",
-      "short_label": "M",
+      "short_label": "🖱",
       "format_val": "{{display ?? '--'}}",
       "unit": "%",
       "color": "{{color_state}}"
