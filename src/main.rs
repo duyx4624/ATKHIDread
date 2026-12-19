@@ -103,9 +103,8 @@ fn cmd_serve(args: &[String]) -> Result<()> {
         eprintln!("迁移自启命令失败：{e:#}");
     }
 
+    let app = Arc::new(App::new(cfg.clone())?);
     history::History::purge(&cfg);
-
-    let app = Arc::new(App::new(cfg.clone()));
     app.warmup();
 
     let ticker = Arc::clone(&app);
@@ -274,7 +273,7 @@ fn cmd_sessions(args: &[String]) -> Result<()> {
         .unwrap_or_else(|| Local::now().format("%Y-%m-%d").to_string());
 
     // 只读构造：查询命令不得归档会话、不得删状态文件（审查 P1-01）
-    let app = App::new_readonly(cfg);
+    let app = App::new_readonly(cfg)?;
     let v = app.sessions_json(&day);
 
     println!(
@@ -300,7 +299,7 @@ fn cmd_cycles(args: &[String]) -> Result<()> {
     let limit = arg_value(args, "--limit")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(10);
-    let app = App::new_readonly(cfg);
+    let app = App::new_readonly(cfg)?;
     let v = app.cycles_json(limit);
 
     if let Some(cur) = v.get("current").filter(|c| !c.is_null()) {
@@ -370,7 +369,7 @@ fn cmd_daily(args: &[String]) -> Result<()> {
     let days = arg_value(args, "--days")
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(14);
-    let app = App::new_readonly(cfg);
+    let app = App::new_readonly(cfg)?;
     let v = app.daily_json(days);
 
     println!("日期        唤醒  在线    首次   末次   电量 首/末/低/高  有线");

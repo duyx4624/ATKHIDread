@@ -118,8 +118,13 @@ pub struct SessionStore {
 }
 
 impl SessionStore {
+    #[cfg(test)]
+    fn load(cfg: &Config) -> Self {
+        Self::try_load(cfg).unwrap()
+    }
+
     /// 服务进程用：允许修复状态文件（归档过期会话、清理残留快照）。
-    pub fn load(cfg: &Config) -> Self {
+    pub fn try_load(cfg: &Config) -> Result<Self> {
         Self::load_with(cfg, true)
     }
 
@@ -128,12 +133,12 @@ impl SessionStore {
     /// 审查 P1-01：查询命令没有单实例锁，若也执行"过期就归档并删除快照"，
     /// 服务还在跑但设备暂时不应答时，一次查询就会把正在使用的会话截断，
     /// 稍后服务再收尾同一 id，账本里就多出一段重复。
-    pub fn load_readonly(cfg: &Config) -> Self {
+    pub fn load_readonly(cfg: &Config) -> Result<Self> {
         Self::load_with(cfg, false)
     }
 
-    fn load_with(cfg: &Config, repair: bool) -> Self {
-        let (max_id, ids) = Self::csv_ids(cfg);
+    fn load_with(cfg: &Config, repair: bool) -> Result<Self> {
+        let (max_id, ids) = Self::csv_ids(cfg)?;
         let mut store = Self {
             open: None,
             resume: None,
@@ -143,10 +148,10 @@ impl SessionStore {
 
         // BOM 容忍：Windows PowerShell 5.1 写的 JSON 带 BOM，直接喂 serde 会整份忽略
         let Some(v) = util::read_json_file(&cfg.session_state_path()) else {
-            return store;
+            return Ok(store);
         };
         let Some(wake_unix) = v.get("wake_unix").and_then(Value::as_i64) else {
-            return store;
+            return Ok(store);
         };
         let last_seen = v
             .get("last_seen_unix")
@@ -158,7 +163,7 @@ impl SessionStore {
             DateTime::from_timestamp(wake_unix, 0).map(|t| t.with_timezone(&Local)),
             DateTime::from_timestamp(last_seen, 0).map(|t| t.with_timezone(&Local)),
         ) else {
-            return store;
+            return Ok(store);
         };
         store.next_id = store.next_id.max(id + 1);
 
@@ -167,7 +172,7 @@ impl SessionStore {
             if repair {
                 let _ = std::fs::remove_file(cfg.session_state_path());
             }
-            return store;
+            return Ok(store);
         }
 
         let session = Session {
@@ -180,7 +185,7 @@ impl SessionStore {
         if !repair {
             // 只读查询：按旧口径展示成"进行中"，但不写任何文件
             store.open = Some(session);
-            return store;
+            return Ok(store);
         }
 
         let stale_after = (cfg.tick_s as i64 * 3).max(180);
@@ -196,19 +201,19 @@ impl SessionStore {
                 }
                 Err(_) => store.pending.push_back(line),
             }
-            return store;
+            return Ok(store);
         }
 
         // 未过期：待确认。第一次应答再决定续接（间隔够近）还是收尾（间隔太远）
         store.resume = Some((session, last_at));
-        store
+        Ok(store)
     }
 
     /// CSV 里已有的最大 id 与全部 id，用于对账与防重号（只读一次文件）。
-    fn csv_ids(cfg: &Config) -> (u64, Vec<u64>) {
+    fn csv_ids(cfg: &Config) -> Result<(u64, Vec<u64>)> {
         let mut max = 0u64;
         let mut ids = Vec::new();
-        for r in util::read_rows(&cfg.sessions_path()) {
+        for r in util::try_read_rows(&cfg.sessions_path())? {
             if r.is_empty() || r[0] == "session_id" {
                 continue;
             }
@@ -217,7 +222,7 @@ impl SessionStore {
                 ids.push(id);
             }
         }
-        (max, ids)
+        Ok((max, ids))
     }
 
     fn row(s: &Session, end: DateTime<Local>, reason: &str) -> String {
@@ -866,7 +871,7 @@ mod tests {
         )
         .unwrap();
 
-        let ro = SessionStore::load_readonly(&c);
+        let ro = SessionStore::load_readonly(&c).unwrap();
         assert!(ro.current().is_some(), "只读模式按进行中展示");
         assert!(
             !c.sessions_path().exists(),
@@ -1079,7 +1084,7 @@ mod tests {
         );
     }
 
-    /// 启动归档失败不能把记录连同快照一起丢掉：那一行要进队列，首拍补写。
+    /// 启动时读不到账本必须保留快照，等账本恢复后再对账。
     #[test]
     fn startup_archive_failure_keeps_record() {
         let c = cfg("startup-fail");
@@ -1097,16 +1102,11 @@ mod tests {
 
         // 断盘：sessions.csv 变成一个目录
         std::fs::create_dir_all(c.sessions_path()).unwrap();
-        let mut s = SessionStore::load(&c);
-        assert_eq!(s.pending_len(), 1, "归档失败的那一行必须进待写队列");
+        assert!(SessionStore::try_load(&c).is_err());
+        assert!(c.session_state_path().exists());
 
-        // 首拍 flush 仍然失败时，快照不能删（它是唯一的记录）
-        assert!(s.flush(&c).is_err());
-        assert!(c.session_state_path().exists(), "写不进去就别动快照");
-
-        // 盘恢复：补写成功，随后才清快照
         std::fs::remove_dir_all(c.sessions_path()).unwrap();
-        s.flush(&c).unwrap();
+        SessionStore::try_load(&c).unwrap();
         let rows = util::read_rows(&c.sessions_path());
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0][6], "service_stop");

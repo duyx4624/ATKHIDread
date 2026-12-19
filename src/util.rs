@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::Path;
 
 use chrono::{DateTime, Local, SecondsFormat};
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 pub fn rfc3339(t: DateTime<Local>) -> String {
     t.to_rfc3339_opts(SecondsFormat::Secs, false)
@@ -68,15 +68,25 @@ pub fn append_line(path: &Path, line: &str) -> Result<()> {
     Ok(())
 }
 
-/// 读一个 CSV 文件的所有行（跳过表头与空行）。
+/// 查询时跳过空行，表头由调用方处理。
 pub fn read_rows(path: &Path) -> Vec<Vec<String>> {
-    let Ok(text) = fs::read_to_string(path) else {
-        return Vec::new();
+    try_read_rows(path).unwrap_or_else(|e| {
+        eprintln!("{e:#}");
+        Vec::new()
+    })
+}
+
+/// 启动对账只能把不存在的账本视为空。拒绝访问、编码错误等必须中止恢复。
+pub fn try_read_rows(path: &Path) -> Result<Vec<Vec<String>>> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("读取账本失败：{}", path.display())),
     };
-    text.lines()
+    Ok(text.trim_start_matches('\u{feff}').lines()
         .filter(|l| !l.trim().is_empty())
         .map(|l| l.split(',').map(|c| c.trim().to_string()).collect())
-        .collect()
+        .collect())
 }
 
 /// 写 JSON 状态文件（先写 .tmp 再替换）。

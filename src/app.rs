@@ -103,7 +103,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cfg: Config) -> Self {
+    pub fn new(cfg: Config) -> Result<Self> {
         Self::build(cfg, false)
     }
 
@@ -111,17 +111,19 @@ impl App {
     ///
     /// 这些命令没有单实例锁，所以**不能**执行启动修复（归档过期会话、删快照），
     /// 否则一次查询就会改动服务正在用的账本（审查 P1-01）。
-    pub fn new_readonly(cfg: Config) -> Self {
+    pub fn new_readonly(cfg: Config) -> Result<Self> {
         Self::build(cfg, true)
     }
 
-    fn build(cfg: Config, readonly: bool) -> Self {
+    fn build(cfg: Config, readonly: bool) -> Result<Self> {
         let started = Local::now();
         let settings = Config::load_file_only();
+        // 先读周期账本，两个账本都可读后才允许修复会话。
+        let cycles = CycleStore::try_load(&cfg)?;
         let sessions = if readonly {
-            SessionStore::load_readonly(&cfg)
+            SessionStore::load_readonly(&cfg)?
         } else {
-            SessionStore::load(&cfg)
+            SessionStore::try_load(&cfg)?
         };
         // 重启后第一拍之前，用状态文件里的最后观测初始化链路：否则失败分支的
         // silent 永远从 0 起算，旧会话会被一直当成在线（审查 P2-06）
@@ -145,7 +147,7 @@ impl App {
                 offline_since: None,
             },
             sessions,
-            cycles: CycleStore::load(&cfg),
+            cycles,
             history: History::new(),
             last_tick: None,
         };
@@ -153,7 +155,7 @@ impl App {
         // 重启后立刻能画出 24h 曲线，不用等重新攒点
         let _ = inner.history.preload(&cfg);
 
-        Self {
+        Ok(Self {
             cfg,
             settings,
             started,
@@ -161,7 +163,7 @@ impl App {
             device: Mutex::new(None),
             last_gap_s: AtomicU64::new(0),
             fail_gap_s: AtomicU64::new(0),
-        }
+        })
     }
 
     /// 冷启动预热：在开始监听之前跑一次，保证首个请求就有值。

@@ -120,11 +120,16 @@ pub struct CycleStore {
 }
 
 impl CycleStore {
-    pub fn load(cfg: &Config) -> Self {
+    #[cfg(test)]
+    fn load(cfg: &Config) -> Self {
+        Self::try_load(cfg).unwrap()
+    }
+
+    pub fn try_load(cfg: &Config) -> Result<Self> {
         // 状态文件可能丢（手工删除/异常退出），用 CSV 里的最大 id 兜底，避免重号。
         // 同时拿到已入账的 id 集合：用来对账，防止"写完 CSV 没来得及更新状态"
         // 的那条在重启后被当成进行中重新归档一次（审查 P1-02）。
-        let (next_id, archived) = Self::csv_ids(cfg);
+        let (next_id, archived) = Self::csv_ids(cfg)?;
         let mut store = Self {
             current: None,
             charge: None,
@@ -144,7 +149,7 @@ impl CycleStore {
         // BOM 容忍：迁移脚本旧版用 PowerShell 的 Set-Content -Encoding UTF8 写过
         // 带 BOM 的快照，直接喂 serde 会让整份状态被忽略（审查 P1-05）
         let Some(v) = util::read_json_file(&cfg.cycle_state_path()) else {
-            return store;
+            return Ok(store);
         };
 
         if let Some(start_unix) = v.get("start_unix").and_then(Value::as_i64) {
@@ -258,14 +263,14 @@ impl CycleStore {
         if store.current.is_some() {
             store.pending_charge_min = None;
         }
-        store
+        Ok(store)
     }
 
     /// 已入账的最大 id + 全部 id（只读一次 CSV）。
-    fn csv_ids(cfg: &Config) -> (u64, std::collections::HashSet<u64>) {
+    fn csv_ids(cfg: &Config) -> Result<(u64, std::collections::HashSet<u64>)> {
         let mut max = 0u64;
         let mut ids = std::collections::HashSet::new();
-        for r in util::read_rows(&cfg.cycles_path()) {
+        for r in util::try_read_rows(&cfg.cycles_path())? {
             if r.is_empty() || r[0] == "cycle_id" {
                 continue;
             }
@@ -274,7 +279,7 @@ impl CycleStore {
                 ids.insert(id);
             }
         }
-        (max + 1, ids)
+        Ok((max + 1, ids))
     }
 
     /// 落盘完整状态（周期 + 插线确认进度）。
