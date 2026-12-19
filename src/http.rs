@@ -103,6 +103,7 @@ fn handle(mut request: Request, app: &App) {
         match route {
             "/" => html_resp(SETTINGS_HTML.replace("{{VER}}", env!("CARGO_PKG_VERSION"))),
             "/index.css" => asset(include_str!("../web/index.css"), "text/css"),
+            "/cycles.js" => asset(include_str!("../web/cycles.js"), "text/javascript"),
             "/explore.js" => asset(include_str!("../web/explore.js"), "text/javascript"),
             "/index.js" => asset(include_str!("../web/index.js"), "text/javascript"),
             "/chart.css" => asset(include_str!("../web/chart.css"), "text/css"),
@@ -148,7 +149,12 @@ fn handle(mut request: Request, app: &App) {
             "/history" => {
                 let hours = int_param(&q, "hours", 24, 1, 24 * 30);
                 let max = int_param(&q, "max", 1200, 100, 5000) as usize;
-                if let Some(start) = q.get("start") {
+                if let Some(id) = q.get("cycle") {
+                    match id.parse::<u64>().ok().and_then(|id| crate::history::cycle(&app.cfg, id, max)) {
+                        Some(data) => json_resp(200, &data),
+                        None => json_resp(404, &json!({"error": "周期不存在或起止时间无效"})),
+                    }
+                } else if let Some(start) = q.get("start") {
                     let today = crate::session::business_today(Local::now());
                     let start = match start.as_str() {
                         "all" => None,
@@ -181,7 +187,11 @@ fn handle(mut request: Request, app: &App) {
                 json_resp(200, &events_json(&app.cfg, days))
             }
             "/cycles" => {
-                let limit = int_param(&q, "limit", 10, 1, 100) as usize;
+                let limit = if q.get("limit").is_some_and(|v| v == "all") {
+                    usize::MAX
+                } else {
+                    int_param(&q, "limit", 10, 1, 100) as usize
+                };
                 json_resp(200, &app.cycles_json(limit))
             }
             "/api/config" => json_resp(200, &config_json(app)),

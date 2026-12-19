@@ -316,12 +316,41 @@ pub fn period(cfg: &Config, start: Option<NaiveDate>, end: NaiveDate, max: usize
     let next = end.succ_opt().ok_or_else(|| anyhow::anyhow!("日期越界"))?;
     let until = boundary(next)?;
     let daily = (end - start).num_days() >= 90;
+    let dates = dates.range(start..=next).copied();
+    let mut data = summarize(cfg, dates, from, until, max, daily);
+    data["start"] = json!(start);
+    data["end"] = json!(end);
+    Ok(data)
+}
+
+/// 以账本中的秒级边界读取，不把下一周期的插线电压跳升计为放电终点。
+pub fn cycle(cfg: &Config, id: u64, max: usize) -> Option<Value> {
+    let row = util::read_rows(&cfg.cycles_path()).into_iter()
+        .find(|r| r.len() >= 12 && r[0].parse::<u64>().ok() == Some(id))?;
+    let from = row[2].parse::<i64>().ok()?;
+    let end = row[5].parse::<i64>().ok()?;
+    if end <= from { return None; }
+    let date = |ts| DateTime::from_timestamp(ts, 0).map(|t| t.with_timezone(&Local).date_naive());
+    let first = date(from)?;
+    let last = date(end)?;
+    let dates = recorded_dates(cfg);
+    // 失联结束时 end 是最后一次成功观测，应保留该点。
+    let until = if row[10] == "unknown_end" { end + 1 } else { end };
+    let mut data = summarize(cfg, dates.range(first..=last).copied(), from, until, max, false);
+    data["until_s"] = json!(end);
+    Some(data)
+}
+
+fn summarize(
+    cfg: &Config, dates: impl Iterator<Item = NaiveDate>, from: i64, until: i64,
+    max: usize, daily: bool,
+) -> Value {
     let mut points = Vec::new();
     let mut days = std::collections::BTreeMap::<NaiveDate, DayLevels>::new();
     let mut samples = 0usize;
     let mut low = None::<u8>;
     let mut high = None::<u8>;
-    for &date in dates.range(start..=next) {
+    for date in dates {
         for p in read_day(cfg, date) {
             if !(from..until).contains(&p.at.timestamp()) { continue; }
             samples += 1;
@@ -344,15 +373,15 @@ pub fn period(cfg: &Config, start: Option<NaiveDate>, end: NaiveDate, max: usize
     let summaries: Vec<_> = days.into_iter().map(|(date, d)| json!({
         "date": date, "min": d.min, "max": d.max, "last": d.last, "wired": d.wired,
     })).collect();
-    Ok(json!({
-        "start": start, "end": end, "from_s": from, "until_s": until,
+    json!({
+        "from_s": from, "until_s": until,
         "daily": daily, "days": summaries, "samples": samples,
         "stats": { "min": low, "max": high },
         "points": points.iter().map(|p| json!({
             "t": p.at.timestamp(), "at": util::rfc3339(p.at), "level": p.level,
             "wired": p.wired, "link": if p.online { "online" } else { "offline" },
         })).collect::<Vec<_>>(),
-    }))
+    })
 }
 
 #[cfg(test)]
@@ -381,6 +410,30 @@ mod tests {
             online: true,
             read_ms: 2,
         }
+    }
+
+    #[test]
+    fn cycle_curve_uses_exact_edges_and_archived_points() {
+        let cfg = cfg("cycle-edges");
+        let mut store = History::new();
+        for (minute, level, wired) in [(1, 99, true), (2, 80, false), (3, 73, false), (4, 92, true)] {
+            store.record(&cfg, point(t(9, minute), level, wired), true).unwrap();
+        }
+        let dir = cfg.data_dir.join("backups/monthly-2026-11");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::rename(cfg.history_path("2026-11-29"), dir.join("history-2026-11-29.csv")).unwrap();
+        for (id, quality) in [(1, "partial"), (2, "unknown_end")] {
+            util::append_line(&cfg.cycles_path(), &format!(
+                "{id},x,{},80,x,{},73,120,0,0,{quality},test,60,discharge",
+                t(9, 2).timestamp(), t(9, 4).timestamp()
+            )).unwrap();
+        }
+        let h = cycle(&cfg, 1, 100).unwrap();
+        assert_eq!(h["samples"], 2);
+        assert_eq!(h["stats"]["max"], 80);
+        assert_eq!(h["points"][1]["level"], 73);
+        assert_eq!(cycle(&cfg, 2, 100).unwrap()["samples"], 3);
+        assert!(cycle(&cfg, 3, 100).is_none());
     }
 
     #[test]

@@ -193,3 +193,32 @@ tr[data-day]:hover .day-link{text-decoration:underline}
   #period-tabs{display:grid;grid-template-columns:repeat(4,1fr)}
   #period-tabs button{text-align:center}
 }
+
+/* 周期浏览 */
+.cycle-controls,.cycle-pages{display:flex;align-items:end;flex-wrap:wrap;gap:10px;margin:12px 0}
+.cycle-controls label[hidden]{display:none}
+.cycle-controls select,.cycle-controls input{font-size:13px;min-height:36px}
+.cycle-controls button{margin-left:auto;font-size:13px}
+#cyc-stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:16px 0}
+#cyc-stats>div{background:var(--bg);padding:12px 16px;border-radius:9px}
+#cyc-stats span{color:var(--sub);font-size:12px}
+#cyc-stats strong{display:block;font-size:20px;font-weight:600;font-variant-numeric:tabular-nums}
+#cycle-scroll{max-height:46vh;overflow:auto}
+.cycle-table thead th{position:sticky;top:0;background:white;z-index:1}
+.cycle-table td{border-bottom:1px solid #eff3f7}
+tr[data-cycle]{cursor:pointer;font-variant-numeric:tabular-nums}
+tr[data-cycle]:hover,tr[data-cycle]:focus-within{background:#f1f7fd}
+.cycle-pages{justify-content:center;align-items:center;color:var(--sub);font-size:13px;margin-bottom:0}
+.cycle-pages button,#cyc-back{padding:5px 12px;background:white;border-color:var(--line);color:var(--accent);font-size:13px}
+#cyc-meta{margin:12px 0;color:var(--sub);font-size:13px}
+@media(max-width:720px){
+  #cyc-stats{grid-template-columns:1fr 1fr;gap:6px;margin:10px 0}
+  #cyc-stats>div{padding:8px}
+  #cyc-stats strong{font-size:16px}
+  .cycle-controls{gap:6px}
+  .cycle-controls label{flex:1 1 40%}
+  .cycle-controls button{width:100%}
+  #cycle-scroll{max-height:32vh}
+  .cycle-table tr>:first-child{position:sticky;left:0;background:white;z-index:1}
+  .cycle-table thead tr>:first-child{z-index:2}
+}

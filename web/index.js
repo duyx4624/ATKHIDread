@@ -282,6 +282,7 @@ function drawCurve(cv,points,axes,windowData){
     let stepH=6, dateLabel=false;
     if(span>48){ stepH=Math.max(24,Math.ceil(span/Math.max(2,Math.floor((W-64)/75))/24)*24); dateLabel=true; }
     else if(span>24){ stepH=12; }
+    else if(span<12){ stepH=Math.max(1,Math.ceil(span*60/Math.min(8,Math.max(2,Math.floor((W-64)/65)))))/60; }
     ctx.textAlign='center';
     // 日期标签从当天 0 点起排，与下面每天的分隔线对齐
     let startT=t0;
@@ -297,7 +298,7 @@ function drawCurve(cv,points,axes,windowData){
       ctx.fillStyle='#8b98a5';
       const lbl=dateLabel
         ?String(dd.getMonth()+1).padStart(2,'0')+'-'+String(dd.getDate()).padStart(2,'0')
-        :String(dd.getHours()).padStart(2,'0')+':00';
+        :hhmm(t);
       ctx.fillText(lbl,x(t),H-6);
     }
 
@@ -690,36 +691,40 @@ function renderDaily(tbody,days,full,openDay){
 }
 function fmtDur(s){s=Math.round(s);let h=Math.floor(s/3600),m=Math.round((s%3600)/60);if(m===60){h++;m=0;}return h?h+'h'+String(m).padStart(2,'0')+'m':m+'m';}
 // 周期记录：放电 / 充电混排，接口已按结束时间倒序
-const QL={charged:'满电出发',partial:'未充满',estimated:'起点估算',incomplete:'观测不完整',unknown_end:'结束未知',full:'已充满',charging:'充电中',backfill:'历史回填'};
-function fmtMDT(iso){
+const QL={charged_estimated:'满电估算',charged:'满电出发',partial:'未充满',estimated:'起点估算',incomplete:'观测不完整',unknown_end:'结束未知',full:'已充满',charging:'充电中',backfill:'历史回填'};
+function fmtMDT(iso,year=false){
   if(!iso)return '--';
   const d=new Date(iso);
-  if(isNaN(d))return iso;
+  if(isNaN(d))return '—';
   const p=n=>String(n).padStart(2,'0');
-  return p(d.getMonth()+1)+'-'+p(d.getDate())+' '+p(d.getHours())+':'+p(d.getMinutes());
+  return (year?d.getFullYear()+'-':'')+p(d.getMonth()+1)+'-'+p(d.getDate())+' '+p(d.getHours())+':'+p(d.getMinutes());
 }
 function cycleRow(c,withId){
   const lv=v=>v==null?'—':v+'%';
   const kind=c.kind==='charge'?'<span class="tag c">充电</span>':'<span class="tag d">放电</span>';
-  const q=QL[c.quality]||c.quality||'';
+  const q=Object.hasOwn(QL,c.quality)?QL[c.quality]:'其他';
   // 编号是 cycles.csv 的 cycle_id，不是行号：筛选时也不会重排
-  const idx=withId?'<td class="n">'+c.cycle_id+'</td>':'';
+  const idx=withId?'<td class="n"><button class="day-link">#'+c.cycle_id+'</button></td>':'';
   // 电量列的空值不是漏数据：起点空=插线前没有无线读数，终点空=失联收尾
   let tip='';
   if(c.start_level==null)tip+='起点电量未观测（插线前没有无线读数）；';
   if(c.end_level==null)tip+='结束电量未知（失联收尾）；';
   const lvCell='<td class="n"'+(tip?' title="'+tip+'"':'')+'>'+lv(c.start_level)+'→'+lv(c.end_level)+'</td>';
-  return '<tr title="周期 #'+c.cycle_id+' · '+q+'">'+idx+'<td>'+kind+'</td>'
-    +'<td class="n">'+fmtMDT(c.start_at)+'</td>'
-    +'<td class="n">'+fmtMDT(c.end_at)+'</td>'
+  return '<tr data-cycle="'+c.cycle_id+'" title="周期 #'+c.cycle_id+' · '+q+'">'+idx+'<td>'+kind+'</td>'
+    +'<td class="n">'+fmtMDT(c.start_at,withId)+'</td>'
+    +'<td class="n">'+fmtMDT(c.end_at,withId)+'</td>'
     +'<td class="n">'+c.duration_text+'</td>'
-    +'<td class="n">'+c.online_text+'</td>'
+    +'<td class="n">'+(c.online_recorded?c.online_text:'—')+'</td>'
     +lvCell
     +'<td>'+q+'</td></tr>';
 }
-function renderCycles(tbody,rows,withId){
-  const empty='<tr><td colspan="'+(withId?8:7)+'" style="color:#8b98a5">还没有周期记录（拔线 / 插线且超过防抖窗口后才会出现）</td></tr>';
+function renderCycles(tbody,rows,withId,open){
+  const empty='<tr><td colspan="'+(withId?8:7)+'" style="color:#8b98a5">暂无匹配的周期记录</td></tr>';
   tbody.innerHTML=rows.length?rows.map(r=>cycleRow(r,withId)).join(''):empty;
+  tbody.onclick=e=>{
+    const tr=e.target.closest('[data-cycle]');
+    if(tr)open(rows[tr.sectionRowIndex]);
+  };
 }
 function cycleSummary(st){
   if(!st)return '还没有满电出发的放电周期，平均续航暂不可算';
@@ -732,7 +737,7 @@ async function loadPanels(){
       fetch('/daily?days=7',{cache:'no-store'}).then(r=>r.json()),
       fetch('/week',{cache:'no-store'}).then(r=>r.json()),
       // 单独兜底：周期接口挂了不该让曲线和时段一起白屏
-      fetch('/cycles?limit=100',{cache:'no-store'}).then(r=>r.json()).catch(()=>null)
+      fetch('/cycles?limit=10',{cache:'no-store'}).then(r=>r.json()).catch(()=>null)
     ]);
     renderInsights(cy?.insights ?? null);
     $('backup-status').textContent=cy?.backup_status || '暂时无法读取备份状态';
@@ -752,7 +757,7 @@ async function loadPanels(){
       +' · 时间轴 '+hourLabel(w.range.from)+'–'+hourLabel(w.range.to)+'（按本周记录）';
     if(cy){
       const cycleRows=cy.history||[];
-      renderCycles($('cycle-body'),cycleRows.slice(0,10),false);
+      renderCycles($('cycle-body'),cycleRows.slice(0,10),false,openCycles);
       $('cycle-sum').textContent=cycleSummary(cy.stats);
     }else{
       $('cycle-sum').textContent='周期记录读取失败';
@@ -777,31 +782,7 @@ async function zoom(kind,range){
   if(['curve','week','daily'].includes(kind)){
     openExplorer(kind,range);
   }else if(kind==='cycles'){
-    const data=await fetch('/cycles?limit=100',{cache:'no-store'}).then(r=>r.json());
-    const all=data.history||[];
-    openModal('周期记录 · 最近 100 个（旧 → 新）',body=>{
-      body.innerHTML='<div class="range-tabs" id="cyc-tabs"></div>'
-        +'<div class="stats-line" id="cyc-count"></div>'
-        +'<table><thead><tr><th>编号</th><th>类型</th><th>开始</th><th>结束</th><th>时长</th><th>在线</th><th>电量</th><th>质量</th></tr></thead>'
-        +'<tbody id="m-cyc"></tbody></table>';
-      const tabs=body.querySelector('#cyc-tabs');
-      const kinds=[['all','全部'],['discharge','放电'],['charge','充电']];
-      let sel='all';
-      const paint=()=>{
-        const rows=sel==='all'?all:all.filter(r=>r.kind===sel);
-        // 弹窗按时间正序展示：编号（cycle_id）从 1 递增，和 cycles.csv 对齐
-        renderCycles(body.querySelector('#m-cyc'),rows.slice().reverse(),true);
-        body.querySelector('#cyc-count').textContent=
-          (sel==='all'?'全部':(sel==='charge'?'充电':'放电'))+' '+rows.length+' 条 · '+cycleSummary(data.stats);
-      };
-      tabs.innerHTML=kinds.map(([k,t])=>'<button data-k="'+k+'"'+(k===sel?' class="on"':'')+'>'+t+'</button>').join('');
-      tabs.querySelectorAll('button').forEach(b=>b.onclick=()=>{
-        sel=b.dataset.k;
-        tabs.querySelectorAll('button').forEach(x=>x.classList.toggle('on',x===b));
-        paint();
-      });
-      paint();
-    });
+    openCycles();
   }
 }
 document.querySelectorAll('.more[data-zoom]').forEach(el=>{

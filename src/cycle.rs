@@ -858,7 +858,8 @@ impl CycleStore {
                 // 排序键：结束时刻。旧数据缺失时退回 0，不丢行
                 let end_unix = r[5].parse::<i64>().unwrap_or(0);
                 // 旧数据没有第 13 列，按 0 处理；没有第 14 列，按放电处理
-                let online = r.get(12).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+                let recorded = r.get(12).and_then(|s| s.parse::<i64>().ok());
+                let online = recorded.unwrap_or(0);
                 let kind = r.get(13).map(|s| s.as_str()).unwrap_or("discharge");
                 Some((
                     end_unix,
@@ -866,6 +867,8 @@ impl CycleStore {
                         "cycle_id": r[0].parse::<u64>().ok()?,
                         "kind": kind,
                         "start_at": r[1],
+                        "start_unix": r[2].parse::<i64>().ok(),
+                        "end_unix": r[5].parse::<i64>().ok(),
                         "end_at": r[4],
                         "start_level": r[3].parse::<u8>().ok(),
                         "end_level": r[6].parse::<u8>().ok(),
@@ -873,6 +876,7 @@ impl CycleStore {
                         "duration_text": util::dur_text(duration),
                         "offline_s": r[8].parse::<i64>().unwrap_or(0),
                         "online_s": online,
+                        "online_recorded": recorded.is_some(),
                         "online_text": util::hours_text(online),
                         "charge_min": r[9].parse::<i64>().unwrap_or(0),
                         "quality": r[10],
@@ -1508,6 +1512,9 @@ mod tests {
         assert_eq!(h[0]["kind"], "charge", "最新一条是充电周期");
         assert_eq!(h[0]["online_text"], util::hours_text(3600));
         assert_eq!(h[1]["online_s"], 12345);
+        assert_eq!(h[1]["online_recorded"], true);
+        assert_eq!(h[1]["start_unix"], 0);
+        assert_eq!(h[1]["end_unix"], 36000);
         assert_eq!(h[1]["end_level"], 20);
         assert_eq!(h[1]["kind"], "discharge");
     }
@@ -1562,6 +1569,7 @@ mod tests {
         .unwrap();
 
         let h = CycleStore::history(&c, 1);
+        assert_eq!(h[0]["online_recorded"], false);
         assert_eq!(h[0]["online_s"], 0, "旧行没有第 13 列，按 0 处理");
         assert_eq!(h[0]["kind"], "discharge", "旧行没有第 14 列，按放电处理");
     }
