@@ -15,12 +15,12 @@
 
 <section class="panels">
   <div class="panel week" data-zoom="week">
-    <div class="ph"><span>使用时段 · 本周（时间轴按近 30 天活跃区间自动裁剪）</span><a class="more" href="#" data-zoom="week">双击放大</a></div>
+    <div class="ph"><span>使用时段 · 本周</span><a class="more" href="#" data-zoom="week">浏览历史</a></div>
     <canvas id="week-thumb"></canvas>
     <div class="heat-sum" id="week-sum"></div>
   </div>
   <div class="panel" data-zoom="curve">
-    <div class="ph"><span>电量曲线 · 预览 1 天</span><a class="more" href="#" data-zoom="curve">双击放大</a></div>
+    <div class="ph"><span>电量曲线 · 近 7 天</span><a class="more" href="#" data-zoom="curve">浏览历史</a></div>
     <canvas id="curve-thumb"></canvas>
   </div>
   <div class="panel" data-zoom="daily">
@@ -126,7 +126,7 @@
 </details>
 
 <footer>
-  <a href="/chart?hours=24">电量曲线</a>
+  <a href="/?zoom=curve">电量曲线</a>
   <a href="/daily?days=14">每日表</a>
   <a href="/cycles">周期记录</a>
   <a href="/daily.csv?days=14">导出每日 CSV</a>
@@ -136,5 +136,6 @@
 </div>
 <div id="modal"><div class="modal-box"><h3><span id="modal-title"></span><button id="modal-close" title="关闭">×</button></h3><div id="modal-body"></div></div></div>
 <div id="toast"></div>
+<script src="/explore.js"></script>
 <script src="/index.js"></script>
 </body></html>

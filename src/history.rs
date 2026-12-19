@@ -1,6 +1,9 @@
 //! 历史采样：内存环形缓冲（24h）+ 按天 CSV 落盘。
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
+use std::path::PathBuf;
+use serde_json::{json, Value};
+use crate::session::{business_day_start, business_today};
 
 use anyhow::Result;
 use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveDate};
@@ -110,20 +113,13 @@ impl History {
         Ok(())
     }
 
-    /// 桶降采样：把 `points` 压缩到约 `max` 个点。
-    ///
-    /// 先按「在线/离线 × 有线/无线」切成连续段，**每段至少保留一个点**，
-    /// 再在段内做桶平均。旧实现直接按全局桶投票，`在线 → 离线 → 在线` 的桶
-    /// 会投出一个在线点，离线断点就这么消失（审查 P2-15）——而曲线正是靠
-    /// `level: null` 断开的，丢掉断点等于把断链画成直线。
-    ///
-    /// 转折点优先于点数预算：状态段多于预算时宁可多几点，也不抹掉断点。
+    /// 每个状态段保留首尾和桶内峰谷，离线断点及短暂插线不受点数预算影响。
     pub fn downsample(points: Vec<Point>, max: usize) -> Vec<Point> {
         let n = points.len();
         if max == 0 || n <= max {
             return points;
         }
-        let bucket = n.div_ceil(max).max(1);
+        let bucket = n.div_ceil(max) * 2;
         let mut out: Vec<Point> = Vec::with_capacity(max.min(n) + 16);
         let mut i = 0;
         while i < n {
@@ -133,14 +129,20 @@ impl History {
                 j += 1;
             }
             let run = &points[i..j];
-            // 段内按桶抽点；段比桶短时整段只出一个点
-            let step = bucket.min(run.len());
-            let mut k = 0;
-            while k < run.len() {
-                let end = (k + step).min(run.len());
-                out.push(aggregate(&run[k..end]));
-                k = end;
+            let mut keep = vec![0, run.len() - 1];
+            for (k, chunk) in run.chunks(bucket).enumerate() {
+                let offset = k * bucket;
+                let mut lo = 0;
+                let mut hi = 0;
+                for (idx, p) in chunk.iter().enumerate() {
+                    if p.level < chunk[lo].level { lo = idx; }
+                    if p.level > chunk[hi].level { hi = idx; }
+                }
+                keep.extend([offset + lo, offset + hi]);
             }
+            keep.sort_unstable();
+            keep.dedup();
+            out.extend(keep.into_iter().map(|idx| run[idx].clone()));
             i = j;
         }
         out
@@ -162,29 +164,9 @@ impl History {
         let last = to.date_naive();
 
         while day <= last {
-            let path = cfg.history_path(&day.format("%Y-%m-%d").to_string());
-            for row in util::read_rows(&path) {
-                if row.len() < 6 {
-                    continue;
-                }
-                let Ok(ts) = row[1].parse::<i64>() else {
-                    continue;
-                };
-                if ts < from.timestamp() || ts > to.timestamp() {
-                    continue;
-                }
-                let Some(at) = DateTime::from_timestamp(ts, 0).map(|t| t.with_timezone(&Local))
-                else {
-                    continue;
-                };
-                out.push(Point {
-                    at,
-                    level: row[2].parse::<u8>().ok(),
-                    wired: row[3] == "1",
-                    online: row[4] == "online",
-                    read_ms: row[5].parse::<u32>().unwrap_or(0),
-                });
-            }
+            out.extend(read_day(cfg, day).into_iter().filter(|p| {
+                (from.timestamp()..=to.timestamp()).contains(&p.at.timestamp())
+            }));
             day = match day.succ_opt() {
                 Some(d) => d,
                 None => break,
@@ -255,23 +237,122 @@ impl History {
     }
 }
 
-/// 一段状态相同的点 → 一个代表点：时间取末点、电量取均值、状态沿用段内状态。
-fn aggregate(c: &[Point]) -> Point {
-    let levels: Vec<u32> = c.iter().filter_map(|p| p.level).map(|v| v as u32).collect();
-    let online = c.first().map(|p| p.online).unwrap_or(false);
-    // 离线段不给电量值：否则零星读数会被连成一条"其实一直在用"的假曲线
-    let level = if online && !levels.is_empty() {
-        Some((levels.iter().sum::<u32>() / levels.len() as u32) as u8)
-    } else {
-        None
-    };
-    Point {
-        at: c.last().map(|p| p.at).expect("段非空"),
-        level,
-        wired: c.first().map(|p| p.wired).unwrap_or(false),
-        online,
-        read_ms: c.iter().map(|p| p.read_ms).sum::<u32>() / c.len().max(1) as u32,
+fn read_day(cfg: &Config, day: NaiveDate) -> Vec<Point> {
+    let mut points: Vec<_> = util::read_rows(&history_file(cfg, day)).into_iter()
+        .filter_map(|row| {
+            if row.len() < 6 { return None; }
+            let ts = row[1].parse().ok()?;
+            let at = DateTime::from_timestamp(ts, 0)?.with_timezone(&Local);
+            Some(Point {
+                at,
+                level: row[2].parse::<u8>().ok().filter(|v| *v <= 100),
+                wired: row[3] == "1",
+                online: row[4] == "online",
+                read_ms: row[5].parse().unwrap_or(0),
+            })
+        }).collect();
+    points.sort_by_key(|p| p.at);
+    points
+}
+
+/// 主文件缺失时才取月归档，避免将同一天的备份重复计入。
+fn history_file(cfg: &Config, day: NaiveDate) -> PathBuf {
+    let live = cfg.history_path(&day.to_string());
+    if live.try_exists().unwrap_or(true) {
+        return live;
     }
+    cfg.data_dir.join("backups").join(format!("monthly-{}", day.format("%Y-%m")))
+        .join(format!("history-{day}.csv"))
+}
+
+fn recorded_dates(cfg: &Config) -> BTreeSet<NaiveDate> {
+    let mut dates = BTreeSet::new();
+    let mut dirs = vec![cfg.data_dir.clone()];
+    if let Ok(entries) = std::fs::read_dir(cfg.data_dir.join("backups")) {
+        for e in entries.flatten() {
+            if e.file_name().to_string_lossy().starts_with("monthly-") {
+                dirs.push(e.path());
+            }
+        }
+    }
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        for e in entries.flatten() {
+            if let Ok(d) = NaiveDate::parse_from_str(&e.file_name().to_string_lossy(), "history-%Y-%m-%d.csv") {
+                dates.insert(d);
+            }
+        }
+    }
+    dates
+}
+
+#[derive(Default)]
+struct DayLevels {
+    min: u8,
+    max: u8,
+    last: u8,
+    wired: bool,
+    count: usize,
+}
+
+/// 日期参数为包含首尾的业务日。长窗口按文件读取，内存中只保留每日统计。
+pub fn period(cfg: &Config, start: Option<NaiveDate>, end: NaiveDate, max: usize) -> Result<Value> {
+    // 短窗口直接读取指定的日文件，单日详情不用扫描数年归档。
+    let dates = match start {
+        Some(d) if (end - d).num_days() < 90 => {
+            (0..=(end - d).num_days() + 1).map(|i| d + ChronoDuration::days(i)).collect()
+        }
+        _ => recorded_dates(cfg),
+    };
+    let start = start.unwrap_or_else(|| {
+        // 最早的采样若在凌晨，归入上一个业务日；空文件不决定图的起点。
+        dates.iter().find_map(|&date| {
+            read_day(cfg, date).first().map(|p| business_today(p.at))
+        }).unwrap_or(end).min(end)
+    });
+    anyhow::ensure!(start <= end, "起始日期不能晚于结束日期");
+    let boundary = |d| business_day_start(d).ok_or_else(|| anyhow::anyhow!("业务日无效"));
+    let from = boundary(start)?;
+    let next = end.succ_opt().ok_or_else(|| anyhow::anyhow!("日期越界"))?;
+    let until = boundary(next)?;
+    let daily = (end - start).num_days() >= 90;
+    let mut points = Vec::new();
+    let mut days = std::collections::BTreeMap::<NaiveDate, DayLevels>::new();
+    let mut samples = 0usize;
+    let mut low = None::<u8>;
+    let mut high = None::<u8>;
+    for &date in dates.range(start..=next) {
+        for p in read_day(cfg, date) {
+            if !(from..until).contains(&p.at.timestamp()) { continue; }
+            samples += 1;
+            if let Some(v) = p.level {
+                low = Some(low.unwrap_or(v).min(v));
+                high = Some(high.unwrap_or(v).max(v));
+                if daily {
+                    let d = days.entry(business_today(p.at)).or_default();
+                    d.min = if d.count == 0 { v } else { d.min.min(v) };
+                    d.max = d.max.max(v);
+                    d.last = v;
+                    d.wired |= p.wired;
+                    d.count += 1;
+                }
+            }
+            if !daily { points.push(p); }
+        }
+    }
+    let points = History::downsample(points, max);
+    let summaries: Vec<_> = days.into_iter().map(|(date, d)| json!({
+        "date": date, "min": d.min, "max": d.max, "last": d.last, "wired": d.wired,
+    })).collect();
+    Ok(json!({
+        "start": start, "end": end, "from_s": from, "until_s": until,
+        "daily": daily, "days": summaries, "samples": samples,
+        "stats": { "min": low, "max": high },
+        "points": points.iter().map(|p| json!({
+            "t": p.at.timestamp(), "at": util::rfc3339(p.at), "level": p.level,
+            "wired": p.wired, "link": if p.online { "online" } else { "offline" },
+        })).collect::<Vec<_>>(),
+    }))
 }
 
 #[cfg(test)]
@@ -300,6 +381,64 @@ mod tests {
             online: true,
             read_ms: 2,
         }
+    }
+
+    #[test]
+    fn archive_fallback_and_business_day_boundaries() {
+        let c = cfg("archived");
+        let mut h = History::new();
+        for (at, level) in [(t(3, 59), 40), (t(4, 0), 30), (t(16, 0), 65)] {
+            h.record(&c, point(at, level, level == 65), true).unwrap();
+        }
+        let path = c.history_path("2026-11-29");
+        let dir = c.data_dir.join("backups/monthly-2026-11");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::rename(&path, dir.join("history-2026-11-29.csv")).unwrap();
+        let today = t(4, 0).date_naive();
+        let prev = today.pred_opt().unwrap();
+        let old = period(&c, Some(prev), prev, 100).unwrap();
+        assert_eq!(old["samples"], 1);
+        assert_eq!(old["stats"]["min"], 40);
+        let long = period(&c, None, today + ChronoDuration::days(370), 100).unwrap();
+        assert_eq!(long["start"], "2026-11-28");
+        assert_eq!(long["days"][1]["min"], 30);
+        assert_eq!(long["days"][1]["max"], 65);
+        assert_eq!(long["days"][1]["wired"], true);
+        assert!(long["points"].as_array().unwrap().is_empty());
+        h.record(&c, point(t(8, 0), 77, false), true).unwrap();
+        let live = period(&c, Some(today), today, 100).unwrap();
+        assert_eq!(live["samples"], 1);
+        assert_eq!(live["points"][0]["level"], 77);
+        assert!(period(&c, Some(today), prev, 100).is_err());
+    }
+
+    #[test]
+    fn all_uses_first_observed_business_day_for_detail_cutoff() {
+        let c = cfg("cutoff");
+        let mut h = History::new();
+        let first = t(12, 0).date_naive();
+        h.record(&c, point(t(12, 0), 54, false), true).unwrap();
+        let at_90 = period(&c, None, first + ChronoDuration::days(89), 100).unwrap();
+        assert_eq!(at_90["start"], first.to_string());
+        assert_eq!(at_90["daily"], false);
+        assert_eq!(at_90["points"][0]["level"], 54);
+        let at_91 = period(&c, None, first + ChronoDuration::days(90), 100).unwrap();
+        assert_eq!(at_91["daily"], true);
+        assert_eq!(at_91["days"][0]["last"], 54);
+    }
+
+    #[test]
+    fn downsample_preserves_real_extrema_and_endpoints() {
+        let mut points: Vec<_> = (0..100).map(|i| {
+            point(t(4, 0) + ChronoDuration::minutes(i), 50, false)
+        }).collect();
+        points[24].level = Some(3);
+        points[25].level = Some(98);
+        let out = History::downsample(points, 5);
+        assert!(out.iter().any(|p| p.level == Some(3)));
+        assert!(out.iter().any(|p| p.level == Some(98)));
+        assert_eq!(out.first().unwrap().at, t(4, 0));
+        assert_eq!(out.last().unwrap().at, t(5, 39));
     }
 
     #[test]

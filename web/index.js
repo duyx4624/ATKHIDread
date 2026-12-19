@@ -224,9 +224,7 @@ $('f').addEventListener('submit',async e=>{
   }finally{ clearTimeout(guard); }
 });
 // ---------- 缩略图 / 放大 ----------
-let curveHours=7;
 let lastWeek=null, weekAbort=null;
-const CURVE_RANGES=[1,3,7,30];
 const WK=['一','二','三','四','五','六','日'];
 function fitCanvas(cv,h){
   const d=window.devicePixelRatio||1;
@@ -236,13 +234,14 @@ function fitCanvas(cv,h){
   const ctx=cv.getContext('2d');ctx.setTransform(d,0,0,d,0,0);
   return {ctx,w,hh};
 }
-function drawCurve(cv,points,axes){
+function drawCurve(cv,points,axes,windowData){
   const {ctx,w:W,hh:H}=fitCanvas(cv,axes?380:0);
   ctx.clearRect(0,0,W,H);
   const padL=axes?42:4,padB=axes?26:4,padT=axes?14:6,padR=axes?14:8;
   const pts=points.filter(p=>p.level!==null);
   if(!pts.length){ctx.fillStyle='#8b98a5';ctx.font='12px system-ui';ctx.textAlign='left';ctx.fillText('暂无数据',padL+4,H/2);return;}
-  const t0=points[0].t,t1=points[points.length-1].t||t0+1;
+  const t0=windowData?.from_s ?? points[0].t;
+  const t1=windowData?.until_s ?? (points[points.length-1].t||t0+1);
   const x=t=>padL+(t-t0)/((t1-t0)||1)*(W-padL-padR);
   const y=v=>H-padB-(v/100)*(H-padT-padB);
 
@@ -280,8 +279,8 @@ function drawCurve(cv,points,axes){
     for(let v=0;v<=100;v+=25){ctx.beginPath();ctx.moveTo(padL,y(v));ctx.lineTo(W-padR,y(v));ctx.stroke();ctx.fillStyle='#8b98a5';ctx.fillText(v+'%',padL-6,y(v)+3);}
     const span=(t1-t0)/3600;
     let stepH=6, dateLabel=false;
-    if(span>48){ stepH=Math.max(24,Math.ceil(span/8/24)*24); dateLabel=true; }
-    else if(span>12){ stepH=12; }
+    if(span>48){ stepH=Math.max(24,Math.ceil(span/Math.max(2,Math.floor((W-64)/75))/24)*24); dateLabel=true; }
+    else if(span>24){ stepH=12; }
     ctx.textAlign='center';
     // 日期标签从当天 0 点起排，与下面每天的分隔线对齐
     let startT=t0;
@@ -302,7 +301,7 @@ function drawCurve(cv,points,axes){
     }
 
     // 每天 0 点的分隔线：让跨天的曲线一眼能切开
-    if((t1-t0)/3600>24){
+    if(span>24 && span<=24*31){
       ctx.save();
       ctx.strokeStyle='#c2d1e2';
       ctx.lineWidth=1;
@@ -322,6 +321,7 @@ function drawCurve(cv,points,axes){
   }
 
   // 渐变面积（缩略图铺淡色，放大图更明显）
+  const gapLimit=Math.min(3600*6,Math.max(60,(t1-t0)/Math.max(1,points.length))*3);
   if(pts.length>1){
     const g=ctx.createLinearGradient(0,padT,0,H-padB);
     g.addColorStop(0,'rgba(24,95,165,'+(axes?.16:.08)+')');
@@ -336,7 +336,11 @@ function drawCurve(cv,points,axes){
       }
       run=[];
     };
-    for(const p of points){ if(p.level===null){flush();continue;} run.push(p); }
+    for(const p of points){
+      if(p.level===null){flush();continue;}
+      if(run.length && p.t-run[run.length-1].t>gapLimit)flush();
+      run.push(p);
+    }
     flush();
   }
 
@@ -344,7 +348,6 @@ function drawCurve(cv,points,axes){
   // 点太密时不再逐个画圆点，否则 24h/461 点会糊成一条色带
   const dense=points.length>140;
   // 间隔超过约 3 个采样周期就断开：离线期间零星读到的点不该连成直线
-  const gapLimit=Math.max(1,(t1-t0)/Math.max(1,points.length))*3;
   for(const p of points){
     if(p.level===null){prev=null;continue;}
     const px=x(p.t),py=y(p.level);
@@ -369,6 +372,7 @@ function drawCurve(cv,points,axes){
   }
   ctx.setLineDash([]);
   cv._curve={points,axes,x,y,W,H};
+  cv.timeAt=px=>Math.floor(t0+(px-padL)/(W-padL-padR)*(t1-t0));
   if(axes)mountCurveHover(cv);
 }
 function mountCurveHover(cv){
@@ -414,7 +418,7 @@ function mountCurveHover(cv){
     octx.setLineDash([3,3]);octx.strokeStyle='rgba(17,24,39,.35)';octx.lineWidth=1;
     octx.beginPath();octx.moveTo(px,10);octx.lineTo(px,h-24);octx.stroke();octx.setLineDash([]);
     octx.beginPath();octx.arc(px,py,4,0,Math.PI*2);octx.fillStyle='#111827';octx.fill();
-    tip.innerHTML=best.at.replace('T',' ').slice(5,16)+' · <b>'+best.level+'%</b> '+(best.wired?'有线':'无线');
+    tip.innerHTML=best.at.replace('T',' ').slice(0,16)+' · <b>'+best.level+'%</b> '+(best.wired?'有线':'无线');
     placeTip(tip,host,cv.offsetLeft+px,cv.offsetTop+py-8);
   };
   cv.onmouseleave=()=>{
@@ -536,14 +540,14 @@ function drawWeek(cv,week,height){
   ctx.lineWidth=1;
   cv._wkBlocks=blocks;
 }
-// 30 天宽视图：左侧固定时间轴 + 右侧横向拖动
+// 多日宽视图：左侧固定时间轴 + 右侧横向拖动
 function drawWeekWide(host,week,opts){
   opts = opts || {};
   const axis=host.querySelector('#week-axis');
   const cv=host.querySelector('#week-big');
   const sc=host.querySelector('#week-scroll');
   // 高度跟着窗口走：大屏更长，小屏不溢出
-  const height=Math.min(780,Math.max(500,window.innerHeight-200)),padT=46,padB=10;
+  const height=Math.min(740,Math.max(340,window.innerHeight*0.88-244)),padT=46,padB=10;
   const dpr=window.devicePixelRatio||1;
   const cols=week.days.length;
   const from=week.range.from,to=week.range.to,span=Math.max(1,to-from);
@@ -621,6 +625,7 @@ function drawWeekWide(host,week,opts){
   }
   ctx.lineWidth=1;
   cv._wkBlocks=blocks;
+  cv.columnWidth=colW;
   mountWeekWideHover(host,cv);
   // 默认停在最右：打开就看到最近几天
   if (!opts.keepScroll) {
@@ -651,7 +656,11 @@ function mountWeekWideHover(host,cv){
   sc.onmousedown=e=>{down=true;sx=e.clientX;sl=sc.scrollLeft;sc.classList.add('dragging');e.preventDefault();};
   document.addEventListener('mouseup',()=>{down=false;sc.classList.remove('dragging');},{signal:weekAbort.signal});
   document.addEventListener('mousemove',e=>{if(down)sc.scrollLeft=sl-(e.clientX-sx);},{signal:weekAbort.signal});
-  sc.onwheel=e=>{if(e.deltaY&&!e.deltaX){sc.scrollLeft+=e.deltaY;e.preventDefault();}};
+  sc.onwheel=e=>{
+    if(e.deltaY&&!e.deltaX && sc.scrollWidth>sc.clientWidth){
+      sc.scrollLeft+=e.deltaY;e.preventDefault();
+    }
+  };
 }
 function fitOn(cv,fn){
   if(cv._ro)cv._ro.disconnect();
@@ -713,7 +722,7 @@ function cycleSummary(st){
 async function loadPanels(){
   try{
     const [h,d,w,cy]=await Promise.all([
-      fetch('/history?hours=24',{cache:'no-store'}).then(r=>r.json()),
+      fetch('/history?hours=168&max=2500',{cache:'no-store'}).then(r=>r.json()),
       fetch('/daily?days=7',{cache:'no-store'}).then(r=>r.json()),
       fetch('/week',{cache:'no-store'}).then(r=>r.json()),
       // 单独兜底：周期接口挂了不该让曲线和时段一起白屏
@@ -722,13 +731,17 @@ async function loadPanels(){
     renderInsights(cy?.insights ?? null);
     $('backup-status').textContent=cy?.backup_status || '暂时无法读取备份状态';
     const dailyCache=d.days.slice().reverse();
-    drawCurve($('curve-thumb'),h.points,false);
+    const thumb=$('curve-thumb');
+    const bounds={from_s:Date.parse(h.from)/1000,until_s:Date.parse(h.to)/1000};
+    const draw=()=>drawCurve(thumb,h.points,false,bounds);
+    draw();
+    fitOn(thumb,draw);
     renderDaily($('daily-body'),dailyCache,false);
     lastWeek=w;
     drawWeek($('week-thumb'),w,280);
     fitOn($('week-thumb'),()=>{if(lastWeek)drawWeek($('week-thumb'),lastWeek,280);});
     $('week-sum').textContent='本周合计 '+fmtDur(w.total_s)+' · 每天平均 '+fmtDur(Math.round(w.total_s/7))
-      +' · 时间轴 '+hourLabel(w.range.from)+'–'+hourLabel(w.range.to)+'（近 30 天学习）';
+      +' · 时间轴 '+hourLabel(w.range.from)+'–'+hourLabel(w.range.to)+'（按本周记录）';
     if(cy){
       const cycleRows=cy.history||[];
       renderCycles($('cycle-body'),cycleRows.slice(0,10),false);
@@ -746,73 +759,20 @@ function openModal(title,build){
 }
 function closeModal(){
   $('modal').classList.remove('show');
+  stopExplorer();
   if(weekAbort){weekAbort.abort();weekAbort=null;}
-  const host = document.getElementById('week-body');
-  if (host && host._ro) { host._ro.disconnect(); host._ro = null; }
 }
 $('modal-close').addEventListener('click',closeModal);
 $('modal').addEventListener('click',e=>{if(e.target.id==='modal')closeModal();});
 document.addEventListener('keydown',e=>{if(e.key==='Escape')closeModal();});
 async function zoom(kind,range){
-  if(kind==='curve'){
-    if(range&&CURVE_RANGES.includes(Number(range)))curveHours=Number(range);
-    openModal('电量曲线',body=>{
-      body.innerHTML='<div class="range-tabs" id="curve-tabs"></div>'
-        +'<div class="stats-line" id="curve-stats">加载中…</div>'
-        +'<canvas id="curve-big" style="width:100%"></canvas>'
-        +'<div class="legend-heat" style="margin-top:10px">'
-        +'<i style="background:#185fa5"></i>无线（实线）'
-        +'<i style="background:#ba7517"></i>有线（虚线·读数虚高）'
-        +'<i style="background:rgba(148,163,184,.4)"></i>离线区间'
-        +'<i style="background:#185fa5;border-radius:50%;width:5px;height:5px"></i>零星读数'
-        +'</div>';
-      const bar=body.querySelector('#curve-tabs');
-      bar.innerHTML=CURVE_RANGES.map(d=>'<button data-h="'+d+'"'+(d===curveHours?' class="on"':'')+'>'+d+' 天</button>').join('');
-      bar.querySelectorAll('button').forEach(b=>b.onclick=()=>{
-        curveHours=Number(b.dataset.h);
-        bar.querySelectorAll('button').forEach(x=>x.classList.toggle('on',x===b));
-        loadCurveRange(body.querySelector('#curve-big'),curveHours);
-      });
-      loadCurveRange(body.querySelector('#curve-big'),curveHours);
-    });
+  if(kind==='curve'||kind==='week'){
+    openExplorer(kind,range);
   }else if(kind==='daily'){
     const d=await fetch('/daily?days=14',{cache:'no-store'}).then(r=>r.json());
     openModal('每日使用表 · 最近 14 天',body=>{
       body.innerHTML='<table><thead><tr><th>日期</th><th>唤醒</th><th>在线</th><th>首次</th><th>末次</th><th>最长</th><th>电量</th><th>有线</th></tr></thead><tbody id="m-daily"></tbody></table>';
       renderDaily(body.querySelector('#m-daily'),d.days.slice().reverse(),true);
-    });
-  }else if(kind==='week'){
-    openModal('使用时段 · 最近 30 天（按住拖动可左右查看）',body=>{
-      body.innerHTML='<div class="week-bar"><span id="wk-label">加载中…</span>'
-        +'<span class="wk-sum" id="wk-sum2"></span></div>'
-        +'<div class="week-body" id="week-body">'
-        +'<canvas id="week-axis"></canvas>'
-        +'<div class="week-scroll" id="week-scroll"><canvas id="week-big"></canvas></div>'
-        +'</div>'
-        +'<div class="legend-heat" style="margin-top:10px">'
-        +'<i style="background:rgba(24,95,165,.35)"></i>在线时段'
-        +'<i style="background:rgba(24,95,165,.08)"></i>今天'
-        +'<i style="background:#e5533d;height:2px;border-radius:1px"></i>当前时间'
-        +'</div>';
-      fetch('/week?days=30',{cache:'no-store'}).then(r=>r.json()).then(w=>{
-        $('wk-label').textContent=w.start+' ~ '+w.end;
-        $('wk-sum2').textContent='合计 '+fmtDur(w.total_s)
-          +' · 活跃 '+hourLabel(w.range.from)+'–'+hourLabel(w.range.to);
-        const host=body.querySelector('#week-body');
-        drawWeekWide(host,w);
-        if (host._ro) host._ro.disconnect();
-        let timer = null;
-        host._ro = new ResizeObserver(() => {
-          clearTimeout(timer);
-          timer = setTimeout(() => {
-            const sc = host.querySelector('#week-scroll');
-            const keep = sc ? sc.scrollLeft : 0;
-            drawWeekWide(host, w, {keepScroll: true});
-            if (sc) sc.scrollLeft = keep;
-          }, 100);
-        });
-        host._ro.observe(host);
-      });
     });
   }else if(kind==='cycles'){
     const data=await fetch('/cycles?limit=100',{cache:'no-store'}).then(r=>r.json());
@@ -841,18 +801,6 @@ async function zoom(kind,range){
       paint();
     });
   }
-}
-async function loadCurveRange(cv,hours){
-  const st=$('curve-stats');
-  if(st)st.textContent='加载中…';
-  const h=await fetch('/history?hours='+hours*24+'&max=1500',{cache:'no-store'}).then(r=>r.json());
-  cv._pts=h.points;
-  drawCurve(cv,h.points,true);
-  fitOn(cv,()=>{if(cv._pts)drawCurve(cv,cv._pts,true);});
-  // 弹窗刚插入时容器还没定宽，等一帧再按真实宽度重绘
-  requestAnimationFrame(()=>requestAnimationFrame(()=>{if(cv._pts)drawCurve(cv,cv._pts,true);}));
-  const lv=h.stats||{};
-  if(st)st.textContent='最低 '+(lv.min??'--')+'% · 最高 '+(lv.max??'--')+'% · '+h.count+' 个采样点（已降采样）';
 }
 document.querySelectorAll('.more[data-zoom]').forEach(el=>{
   el.addEventListener('click',e=>{e.preventDefault();e.stopPropagation();zoom(el.dataset.zoom);});

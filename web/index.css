@@ -106,3 +106,47 @@ footer a{color:var(--accent);text-decoration:none;margin-right:10px}
 .compare b{text-align:right;font-weight:500}
 #recent-bar{background:var(--accent)}
 @media(max-width:600px){.insights{grid-template-columns:1fr}.panels{grid-template-columns:minmax(0,1fr)}}
+
+/* 历史浏览 */
+#period-tabs,.period-nav,#date-fields,.calendar-caption,#scale{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+#period-tabs[hidden],#axis-option[hidden]{display:none}
+.period-nav{margin:12px 0;font-size:13px;color:var(--sub)}
+.period-nav button,.period-nav input:not([type=checkbox]){border:1px solid var(--line);border-radius:7px;background:white;color:var(--text);padding:6px 10px;font:inherit}
+.period-nav button{cursor:pointer}
+.period-nav button:disabled{opacity:.4;cursor:default}
+.period-nav button:enabled:hover,.range-tabs button:hover{border-color:var(--accent);color:var(--accent)}
+.range-tabs button.on:hover{color:white}
+.period-nav button:focus-visible,.range-tabs button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+#axis-option{flex-direction:row;margin-left:auto;align-items:center}
+#period-info{background:#f6f8fb;padding:9px 12px;border-radius:7px;font-variant-numeric:tabular-nums}
+#period-plot{min-width:0}
+.period-curve{position:relative}
+#curve-big{display:block;width:100%;cursor:crosshair}
+.day-strip{font-size:12px;color:var(--sub);padding:5px 16px 6px 42px}
+.strip-track{height:14px;background:#f1f5f9;margin:6px 0;position:relative;border-radius:4px;overflow:hidden}
+.strip-track i{position:absolute;top:0;bottom:0;background:#80b4e8;min-width:2px}
+.strip-labels{display:flex;justify-content:space-between;font-size:10px}
+.legend-heat .blue{background:#185fa5}
+.legend-heat .orange{background:#bd6b17}
+.legend-heat .pale{background:#bdd9f3}
+.calendar-scroll{overflow-x:auto;padding:8px 2px}
+#year-grid{display:grid;align-items:center;min-width:810px;gap:4px;font-size:11px;color:var(--sub);white-space:nowrap}
+#year-grid button,#scale i{display:block;border:none;padding:0;border-radius:3px;aspect-ratio:1}
+#year-grid button{width:100%;cursor:pointer}
+#year-grid button:disabled{cursor:default;box-shadow:inset 0 0 0 1px #f1f4f7}
+#year-grid button:enabled:hover,#year-grid button:focus-visible,#year-grid button.today{outline:2px solid #174f85;outline-offset:1px}
+.calendar-caption{justify-content:space-between;font-size:12px;color:var(--sub);margin-top:12px}
+#scale{gap:4px}
+#scale i{width:12px}
+@media(max-width:620px){
+  #modal{padding:6px}
+  .modal-box{padding:12px;width:100%;max-height:96vh}
+  #period-tabs{gap:5px}
+  #period-tabs button,.period-nav button{padding:5px 9px}
+  #date-fields{order:2;flex-basis:100%;gap:4px}
+  #date-fields input{min-width:0;flex:1;padding:5px 2px}
+  #axis-option{margin-left:0}
+  .strip-labels{font-size:9px}
+  #period-tabs{display:grid;grid-template-columns:repeat(4,1fr)}
+  #period-tabs button{text-align:center}
+}

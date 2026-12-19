@@ -428,56 +428,24 @@ impl SessionStore {
         out
     }
 
-    /// 从近 `days` 天的使用分布里推断"活跃小时带"：返回 `(from, to)`。
-    ///
-    /// 口径是**业务日**：每天从 04:00 到次日 03:59，凌晨 0–4 点算前一天的尾巴。
-    /// 因此返回值是"相对 04:00 的小时偏移"（0–24），而不是自然小时。
-    pub fn active_range(&self, cfg: &Config, days: i64) -> (u8, u8) {
-        let now = Local::now();
-        let days = days.clamp(1, 60);
-        let first_day = business_today(now) - ChronoDuration::days(days - 1);
-        let bounds = business_bounds(first_day, days);
-        let start_ts = bounds[0];
-
-        // 每个业务日 × 每个小时，是否有过在线（按业务日边界切，不用 86400 推算）
-        let mut hit = vec![[false; 24]; days as usize];
-        for (a, b) in self.intervals_between(cfg, start_ts, now.timestamp(), now, true) {
-            for d in 0..days as usize {
-                let x = a.max(bounds[d]);
-                let y = b.min(bounds[d + 1]);
-                if y <= x {
-                    continue;
-                }
-                mark_hours(&mut hit[d], bounds[d], x, y);
+    /// 依据正在查看的业务日自动裁剪。与前端一样把 23/25 小时日映射到 24 格。
+    pub fn active_range(bounds: &[i64], spans: &[(i64, i64)]) -> (u8, u8) {
+        let mut hit = [false; 24];
+        for window in bounds.windows(2) {
+            let (start, end) = (window[0], window[1]);
+            let width = end - start;
+            if width <= 0 { continue; }
+            for &(a, b) in spans {
+                let a = a.max(start);
+                let b = b.min(end);
+                if b <= a { continue; }
+                let left = (a - start) * 86_400 / width;
+                let right = ((b - start) * 86_400 + width - 1) / width;
+                mark_hours(&mut hit, 0, left, right);
             }
         }
-
-        let mut counts = [0usize; 24];
-        for day in &hit {
-            for (h, on) in day.iter().enumerate() {
-                if *on {
-                    counts[h] += 1;
-                }
-            }
-        }
-
-        // 阈值基数用"实际有记录的天数"：刚装几天时 30 天的 10% 永远达不到，
-        // 会导致自适应永远退回 0–24
-        let active_days = hit.iter().filter(|d| d.iter().any(|x| *x)).count().max(1);
-        let threshold = (((active_days as f64) * 0.1).ceil() as usize)
-            .max(1)
-            .min(active_days);
-        let mut first: Option<usize> = None;
-        let mut last = 0usize;
-        for (h, count) in counts.iter().enumerate() {
-            if *count >= threshold {
-                if first.is_none() {
-                    first = Some(h);
-                }
-                last = h;
-            }
-        }
-
+        let first = hit.iter().position(|x| *x);
+        let last = hit.iter().rposition(|x| *x).unwrap_or(0);
         let Some(f) = first else { return (0, 24) };
 
         // 两端各留余量；若活跃只到 24:00 之前，就不必把次日凌晨也画进来

@@ -68,8 +68,9 @@ hidread 做三件事：
 | `/` | 设置页（内嵌 HTML，无外部资源） |
 | `/battery` | 当前电量快照与链路状态 |
 | `/history?hours=&max=` | 曲线数据，极值在降采样前计算 |
+| `/history?start=all&end=2026-12-31` | 起止业务日查询，start 可用 YYYY-MM-DD；超过 90 天逐文件汇总为每日峰谷、末次电量和插线标记 |
 | `/daily?days=` | 每日在线时长与电量跨度 |
-| `/week?days=&start=` | 周视图：按业务日切分的会话段 + 活跃时间轴 |
+| `/week?days=&start=` | 1 至 60 天返回业务日会话段和所选范围的活跃时间轴，61 至 366 天只统计每天在线秒数 |
 | `/api/config` | 读写配置（POST 需 `application/json` + 回环来源） |
 | `/health` | 存活与设备状态 |
 

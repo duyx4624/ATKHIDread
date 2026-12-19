@@ -630,7 +630,8 @@ impl App {
         let now = Local::now();
         // 与 daily 同步：业务日 04:00 起，凌晨未睡时"今天"仍是前一天
         let today = business_today(now);
-        let days = days.clamp(1, 60);
+        let days = days.clamp(1, 366);
+        let summary = days > 60;
 
         let start_date = start
             .and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
@@ -646,7 +647,6 @@ impl App {
             });
 
         let store = { self.inner.lock().unwrap().sessions.clone() };
-        let (from_h, to_h) = store.active_range(&self.cfg, 30);
 
         // 业务日边界逐日按本地 04:00 换算：夏令时切换日相邻边界不是 86400 秒，
         // 用固定步进会让后面的列整体偏移（审查 P2-09）
@@ -654,10 +654,16 @@ impl App {
         let win_to = bounds[days as usize];
         // 只读一次 CSV，派生"合并区间（画图）"与"原始区间（统计）"两个视图
         let raw = store.spans_between(&self.cfg, bounds[0], win_to, now);
-        let segs = SessionStore::merge(&raw, (self.cfg.sleep_s as i64 * 3).max(300));
+        let (from_h, to_h) = if summary { (0, 24) } else {
+            SessionStore::active_range(&bounds, &raw)
+        };
+        let segs = if summary { Vec::new() } else {
+            SessionStore::merge(&raw, (self.cfg.sleep_s as i64 * 3).max(300))
+        };
 
         let mut days_out = Vec::new();
         let mut total = 0i64;
+        let mut cursor = 0;
         for i in 0..days as usize {
             let d0 = bounds[i];
             let d1 = bounds[i + 1];
@@ -670,7 +676,10 @@ impl App {
                 }
             }
             let mut day_total = 0i64;
-            for (a, b) in &raw {
+            while cursor < raw.len() && raw[cursor].1 <= d0 {
+                cursor += 1;
+            }
+            for (a, b) in raw[cursor..].iter().take_while(|(a, _)| *a < d1) {
                 let x = (*a).max(d0);
                 let y = (*b).min(d1);
                 if y > x {
@@ -828,6 +837,27 @@ fn open_target(cfg: &Config) -> Result<Opened> {
 #[cfg(test)]
 mod tests {
     use super::jitter;
+
+    #[test]
+    fn year_summary_includes_leap_day_without_merging_idle_minutes() {
+        use super::*;
+        use chrono::TimeZone;
+        let mut cfg = Config::default();
+        cfg.data_dir = std::env::temp_dir().join(format!("hidread-year-{}", std::process::id()));
+        let base = Local.with_ymd_and_hms(2024, 2, 29, 2, 0, 0).unwrap().timestamp();
+        for (id, a, b) in [(1, base, base + 600), (2, base + 660, base + 7800)] {
+            util::append_line(&cfg.sessions_path(), &format!("{id},x,{a},x,{b},0,test")).unwrap();
+        }
+        let app = App::new_readonly(cfg).unwrap();
+        let year = app.week_json(Some("2024-01-01"), 366);
+        assert_eq!(year["days"][59]["date"], "2024-02-29");
+        assert_eq!(year["days"][59]["total_s"], 600);
+        assert_eq!(year["total_s"], 7740);
+        let month = app.week_json(Some("2024-02-01"), 29);
+        assert_eq!(month["total_s"], year["total_s"]);
+        assert_eq!(month["range"]["to"], 24);
+        std::fs::remove_dir_all(&app.cfg.data_dir).unwrap();
+    }
 
     #[test]
     fn history_merges_disk_and_ring_at_second_precision() {

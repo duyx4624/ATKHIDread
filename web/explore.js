@@ -1,0 +1,362 @@
+// 业务日从本地 04:00 开始。日期运算只处理日历，不用固定秒数跨越夏令时。
+function dayKey(d){
+  return [d.getFullYear(),String(d.getMonth()+1).padStart(2,'0'),String(d.getDate()).padStart(2,'0')].join('-');
+}
+function shiftDay(key,n){
+  const d=new Date(key+'T12:00:00');
+  d.setDate(d.getDate()+n);
+  return dayKey(d);
+}
+function businessKey(d){
+  return shiftDay(dayKey(d),d.getHours()<4?-1:0);
+}
+function dayCount(a,b){
+  return 1+(Date.parse(b)-Date.parse(a))/86400000;
+}
+function monthStart(key,n=0){
+  const d=new Date(key.slice(0,7)+'-01T12:00:00');
+  d.setMonth(d.getMonth()+n);
+  return dayKey(d);
+}
+function monday(key){
+  return shiftDay(key,-((new Date(key+'T12:00:00').getDay()+6)%7));
+}
+
+let explorerCleanup;
+function stopExplorer(){
+  explorerCleanup?.();
+  explorerCleanup=null;
+}
+function openExplorer(kind,range){
+  stopExplorer();
+  const today=businessKey(new Date());
+  const curve=kind==='curve';
+  const presets=curve
+    ? [['1','1 天'],['3','3 天'],['7','7 天'],['30','30 天'],['90','90 天'],['180','半年'],['365','一年'],['all','全部']]
+    : [['week','本周'],['30','近 30 天'],['month','按月'],['year','按年']];
+  const initial=presets.some(([v])=>v===range)?range:(curve?'7':'30');
+  let state, previous, controller, cleanup, full=false;
+  function clear(){
+    controller?.abort();
+    cleanup?.();
+    cleanup=null;
+    if(weekAbort)weekAbort.abort();
+  }
+  explorerCleanup=clear;
+
+  function period(mode,anchor){
+    let start,end;
+    if(mode==='year'){
+      start=anchor.slice(0,4)+'-01-01';
+      end=anchor.slice(0,4)+'-12-31';
+    }else if(mode==='month'){
+      start=monthStart(anchor);
+      end=shiftDay(monthStart(anchor,1),-1);
+    }else if(mode==='week'){
+      start=monday(anchor);
+      end=shiftDay(start,6);
+    }else{
+      end=anchor;
+      start=mode==='all'?'all':shiftDay(end,1-Number(mode));
+    }
+    return {mode,start,end};
+  }
+  function move(n){
+    const {mode,start,end}=state;
+    if(state.detail){detail(shiftDay(start,n));return;}
+    if(mode==='month'||mode==='year'){
+      show(period(mode,monthStart(start,n*(mode==='year'?12:1))));
+    }else if(mode==='week'){
+      show(period(mode,shiftDay(start,n*7)));
+    }else{
+      const days=dayCount(start,end);
+      const to=shiftDay(end,n*days);
+      const last=to>today?today:to;
+      show({mode,start:shiftDay(last,1-days),end:last});
+    }
+  }
+  function detail(date){
+    if(date>today)return;
+    if(!state.detail)previous=state;
+    show({mode:'1',start:date,end:date,detail:true});
+  }
+  function latest(){
+    if(state.detail){detail(today);return;}
+    if(state.mode==='custom'){
+      const days=dayCount(state.start,state.end);
+      show({mode:'custom',start:shiftDay(today,1-days),end:today});
+    }else show(period(state.mode,today));
+  }
+  openModal(curve?'电量曲线':'使用时段',body=>{
+    body.innerHTML='<div class="range-tabs" id="period-tabs"></div>'
+      +'<div class="period-nav"><button id="back-view">← 返回</button><button id="earlier">‹ 上一段</button>'
+      +'<div id="date-fields"></div><button id="later">下一段 ›</button>'
+      +'<button id="latest">回到最近</button><label id="axis-option"><input type="checkbox" id="full-axis">完整 24 小时</label></div>'
+      +'<div id="period-info" class="stats-line" role="status"></div><div id="period-plot"></div>';
+    for(const [v,label] of presets){
+      const tab=document.createElement('button');
+      tab.dataset.mode=v;
+      tab.textContent=label;
+      tab.onclick=()=>show(period(v,today));
+      $('period-tabs').append(tab);
+    }
+    $('earlier').onclick=()=>move(-1);
+    $('later').onclick=()=>move(1);
+    $('latest').onclick=latest;
+    $('back-view').onclick=()=>show(previous);
+    $('full-axis').onchange=e=>{full=e.target.checked;show(state);};
+    show(period(initial,today));
+  });
+
+  function controls(){
+    const {mode,start,end}=state;
+    const single=mode==='1';
+    $('modal-body').parentElement.scrollTop=0;
+    $('modal-title').textContent=single?'单日详情 · 电量与使用时段':curve?'电量曲线':'使用时段';
+    $('period-tabs').hidden=!!state.detail;
+    $('back-view').hidden=!state.detail;
+    $('axis-option').hidden=curve||single||mode==='year';
+    $('earlier').disabled=start==='all'||start<'1001-01-01';
+    $('later').disabled=end>=today;
+    $('earlier').textContent='‹ 上一'+(single?'天':mode==='year'?'年':mode==='month'?'月':mode==='week'?'周':'段');
+    $('later').textContent='下一'+(single?'天':mode==='year'?'年':mode==='month'?'月':mode==='week'?'周':'段')+' ›';
+    for(const tab of $('period-tabs').children){
+      tab.classList.toggle('on',tab.dataset.mode===mode);
+    }
+    const fields=$('date-fields');
+    fields.replaceChildren();
+    function field(type,value,label,max){
+      const el=document.createElement('input');
+      el.type=type;el.value=value;el.max=max;
+      el.min=type==='number'?'1000':type==='month'?'1000-01':'1000-01-01';
+      el.setAttribute('aria-label',label);
+      el.required=true;fields.append(el);
+      return el;
+    }
+    if(mode==='year'||mode==='month'){
+      const year=mode==='year';
+      const size=year?4:7;
+      const pick=field(year?'number':'month',start.slice(0,size),year?'年份':'月份',today.slice(0,size));
+      pick.onchange=()=>{if(pick.reportValidity())show(period(mode,pick.value+(year?'-01-01':'-01')));};
+    }else if(!curve||single){
+      const pick=field('date',end>today?today:end,'跳转日期',today);
+      pick.onchange=()=>{
+        if(!pick.reportValidity())return;
+        if(state.detail)detail(pick.value);
+        else show(period(mode,pick.value));
+      };
+    }else{
+      const a=field('date',start==='all'?'':start,'起始日期',today);
+      fields.append('至');
+      const b=field('date',end,'结束日期',today);
+      const go=document.createElement('button');
+      go.textContent='查看';
+      go.onclick=()=>{
+        if(!a.reportValidity()||!b.reportValidity())return;
+        if(a.value>b.value){toast('起始日期不能晚于结束日期',true);return;}
+        show({mode:a.value===b.value?'1':'custom',start:a.value,end:b.value});
+      };
+      fields.append(go);
+    }
+  }
+
+  async function show(next){
+    clear();
+    state=next;
+    controls();
+    const {mode,start,end}=next;
+    const single=mode==='1';
+    controller=new AbortController();
+    const {signal}=controller;
+    const plot=$('period-plot'),info=$('period-info');
+    plot.replaceChildren();
+    info.textContent='正在读取记录…';
+    async function get(url){
+      const r=await fetch(url,{cache:'no-store',signal});
+      if(!r.ok)throw Error('读取失败，请检查日期或服务状态');
+      return r.json();
+    }
+    try{
+      const [h,w]=await Promise.all([
+        (curve||single)?get('/history?start='+start+'&end='+end+'&max=3500'):null,
+        (!curve||single)?get('/week?start='+start+'&days='+dayCount(start,end)):null
+      ]);
+      if(signal.aborted)return;
+      if(h){
+        if(start==='all')$('date-fields').querySelector('input').value=h.start;
+        info.textContent=(single?h.start+' 04:00 至次日 04:00':h.start+' 至 '+h.end+' · 每天 04:00 起')+' · '+(h.stats.min==null?'暂无电量记录':
+          '最低 '+h.stats.min+'% · 最高 '+h.stats.max+'% · '+h.samples.toLocaleString()+' 个采样点');
+        if(single)drawDayStrip(plot,w.days[0]);
+        cleanup=mountPeriodCurve(plot,h,single?null:detail);
+      }else{
+        const active=w.days.filter(d=>d.total_s>0).length;
+        const elapsed=w.days.filter(d=>d.date<=today).length;
+        info.textContent=start+' 至 '+end+' · 合计 '+fmtDur(w.total_s)+' · 日均 '+fmtDur(w.total_s/Math.max(1,elapsed))+' · 使用 '+active+' 天';
+        if(mode==='year')drawCalendar(plot,w,detail);
+        else cleanup=mountPeriodWeek(plot,w,full,detail);
+      }
+    }catch(e){
+      if(!signal.aborted)info.textContent='无法显示记录 · '+e.message;
+    }
+  }
+}
+
+function drawCalendar(host,week,detail){
+  host.innerHTML='<div class="calendar-scroll"><div id="year-grid"></div></div>'
+    +'<div class="calendar-caption"><span id="day-summary">点击日期查看当天电量和使用时段</span>'
+    +'<span id="scale">0 小时 </span></div>';
+  const grid=$('year-grid');
+  const colors=['#edf1f6','#cbe3fa','#8dbfea','#488ed0','#185fa5'];
+  const offset=dayCount(monday(week.start),week.start)-1;
+  const columns=Math.ceil((week.days.length+offset)/7);
+  grid.style.gridTemplateColumns='28px repeat('+columns+',minmax(11px,1fr))';
+  function add(el,col,row){
+    el.style.gridColumn=col;
+    el.style.gridRow=row;
+    grid.append(el);
+  }
+  for(let i=0;i<7;i++){
+    const label=document.createElement('span');
+    label.textContent='周'+WK[i];
+    add(label,1,i+2);
+  }
+  week.days.forEach((d,i)=>{
+    const col=2+Math.floor((offset+i)/7);
+    if(d.date.endsWith('-01')){
+      const label=document.createElement('span');
+      label.textContent=Number(d.date.slice(5,7))+'月';
+      add(label,col+' / span 3',1);
+    }
+    const cell=document.createElement('button');
+    const hours=d.total_s/3600;
+    const index=hours===0?0:hours<2?1:hours<5?2:hours<8?3:4;
+    cell.dataset.date=d.date;
+    cell.disabled=d.date>week.today;
+    cell.style.backgroundColor=cell.disabled?'transparent':colors[index];
+    if(d.date===week.today)cell.className='today';
+    cell.title=d.date+' · '+(cell.disabled?'尚未到来':hours?'在线 '+fmtDur(d.total_s):'无在线记录');
+    cell.setAttribute('aria-label',cell.title);
+    cell.onfocus=cell.onmouseenter=()=>{$('day-summary').textContent=cell.title;};
+    cell.onclick=()=>detail(d.date);
+    add(cell,col,2+(offset+i)%7);
+  });
+  colors.forEach((c,i)=>{
+    const swatch=document.createElement('i');
+    swatch.style.backgroundColor=c;
+    swatch.title=['无记录','不足 2 小时','2 至 5 小时','5 至 8 小时','8 小时及以上'][i];
+    $('scale').append(swatch);
+  });
+  $('scale').append(' 8 小时以上');
+  const today=grid.querySelector('.today');
+  if(today)grid.parentElement.scrollLeft=today.getBoundingClientRect().left-grid.getBoundingClientRect().left-grid.parentElement.clientWidth/2;
+}
+
+function mountPeriodWeek(host,w,full,detail){
+  if(full)w.range={from:0,to:24};
+  host.innerHTML='<div class="week-body" id="week-body"><canvas id="week-axis"></canvas>'
+    +'<div class="week-scroll" id="week-scroll"><canvas id="week-big"></canvas></div></div>'
+    +'<div class="legend-heat">点击任意一列查看当天详情 · 拖动可左右浏览 · 红线为当前时间</div>';
+  const box=$('week-body'),cv=$('week-big');
+  let x;
+  cv.onpointerdown=e=>{x=e.clientX;};
+  cv.onclick=e=>{
+    if(Math.abs(e.clientX-x)>4)return;
+    const day=w.days[Math.floor((e.clientX-cv.getBoundingClientRect().left)/cv.columnWidth)];
+    if(day && day.date<=w.today)detail(day.date);
+  };
+  drawWeekWide(box,w);
+  const ro=new ResizeObserver(()=>drawWeekWide(box,w,{keepScroll:true}));
+  ro.observe(box);
+  return ()=>ro.disconnect();
+}
+
+function drawDayStrip(host,d){
+  const block=document.createElement('div');
+  block.className='day-strip';
+  block.innerHTML='<div>在线 '+fmtDur(d.total_s)+' · '+(d.segments.length?'悬停查看时段':'无在线记录')+'</div>'
+    +'<div class="strip-track"></div><div class="strip-labels"><span>04:00</span><span>10:00</span>'
+    +'<span>16:00</span><span>22:00</span><span>次日 04:00</span></div>';
+  for(const [a,b] of d.segments){
+    const bar=document.createElement('i');
+    bar.style.left=segOff(d,a)/24*100+'%';
+    bar.style.width=(b-a)/d.span_s*100+'%';
+    bar.title=hhmm(a)+' – '+hhmm(b);
+    block.querySelector('.strip-track').append(bar);
+  }
+  host.append(block);
+}
+
+function mountPeriodCurve(host,h,detail){
+  host.insertAdjacentHTML('beforeend','<div class="period-curve"><canvas id="curve-big"></canvas></div>'
+    +'<div class="legend-heat">'+(h.daily
+    ?'<i class="pale"></i>每日最低至最高<i class="blue"></i>末次电量<i class="orange"></i>当天插过线'
+    :'<i class="blue"></i>无线<i class="orange"></i>有线（读数可能偏高）<i class="pale"></i>离线')
+    +(detail?' · 点击图表查看单日详情':'')+'</div>');
+  const cv=$('curve-big');
+  function draw(){
+    if(h.daily && h.days.length)drawDailyCurve(cv,h);
+    else drawCurve(cv,h.points,true,h);
+  }
+  if(detail)cv.onclick=e=>{
+    if(!cv.timeAt)return;
+    const t=cv.timeAt(e.clientX-cv.getBoundingClientRect().left);
+    if(t>=h.from_s && t<h.until_s)detail(businessKey(new Date(t*1000)));
+  };
+  draw();
+  const ro=new ResizeObserver(draw);
+  ro.observe(cv);
+  return ()=>ro.disconnect();
+}
+
+function drawDailyCurve(cv,h){
+  const {ctx,w,hh}=fitCanvas(cv,Math.max(230,Math.min(360,window.innerHeight*0.88-248)));
+  const left=42,right=16,top=16,bottom=hh-32;
+  const span=h.until_s-h.from_s;
+  const x=t=>left+(t-h.from_s)/span*(w-left-right);
+  const y=v=>bottom-v/100*(bottom-top);
+  cv.timeAt=px=>h.from_s+(px-left)/(w-left-right)*span;
+  ctx.font='11px system-ui';
+  ctx.fillStyle='#66768a';
+  ctx.textAlign='right';
+  for(let v=0;v<=100;v+=25){
+    ctx.fillText(v+'%',left-6,y(v)+4);
+    ctx.fillStyle='#e9eff5';ctx.fillRect(left,y(v),w-left-right,1);
+    ctx.fillStyle='#66768a';
+  }
+  const count=Math.max(1,Math.floor((w-left-right)/90));
+  ctx.textAlign='center';
+  for(let i=0;i<count;i++){
+    const t=h.from_s+i*span/count;
+    const date=dayKey(new Date(t*1000));
+    ctx.fillText(span>31536000?date.slice(0,7):date.slice(5),x(t),hh-7);
+  }
+  const width=Math.max(1,Math.min(8,(w-left-right)/dayCount(h.start,h.end)*0.72));
+  const lookup=new Map();
+  let prev=null;
+  for(const d of h.days){
+    lookup.set(d.date,d);
+    const px=x(Date.parse(d.date+'T16:00:00')/1000);
+    ctx.fillStyle='#bdd9f3';
+    ctx.fillRect(px-width/2,y(d.max),width,Math.max(2,y(d.min)-y(d.max)));
+    if(prev && dayCount(prev.date,d.date)===2){
+      ctx.strokeStyle='#185fa5';ctx.lineWidth=1.5;
+      ctx.beginPath();ctx.moveTo(prev.x,y(prev.last));ctx.lineTo(px,y(d.last));ctx.stroke();
+    }
+    ctx.fillStyle='#185fa5';ctx.fillRect(px-1.25,y(d.last)-1.25,2.5,2.5);
+    if(d.wired){
+      ctx.fillStyle='#bd6b17';ctx.fillRect(px-width/2,bottom+4,width,4);
+    }
+    prev={...d,x:px};
+  }
+  const host=cv.parentElement;
+  const tip=host.querySelector('.heat-tip')||document.createElement('div');
+  tip.className='heat-tip';tip.style.display='none';host.append(tip);
+  cv.onmousemove=e=>{
+    const px=e.clientX-cv.getBoundingClientRect().left;
+    const d=lookup.get(businessKey(new Date(cv.timeAt(px)*1000)));
+    if(!d){tip.style.display='none';return;}
+    tip.textContent=d.date+' · '+d.min+'–'+d.max+'% · 末次 '+d.last+'%'+(d.wired?' · 有线':'');
+    placeTip(tip,host,px,y(d.max)-8);
+  };
+  cv.onmouseleave=()=>{tip.style.display='none';};
+}

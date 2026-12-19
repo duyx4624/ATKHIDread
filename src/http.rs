@@ -103,6 +103,7 @@ fn handle(mut request: Request, app: &App) {
         match route {
             "/" => html_resp(SETTINGS_HTML.replace("{{VER}}", env!("CARGO_PKG_VERSION"))),
             "/index.css" => asset(include_str!("../web/index.css"), "text/css"),
+            "/explore.js" => asset(include_str!("../web/explore.js"), "text/javascript"),
             "/index.js" => asset(include_str!("../web/index.js"), "text/javascript"),
             "/chart.css" => asset(include_str!("../web/chart.css"), "text/css"),
             "/chart.js" => asset(include_str!("../web/chart.js"), "text/javascript"),
@@ -135,7 +136,29 @@ fn handle(mut request: Request, app: &App) {
             "/history" => {
                 let hours = int_param(&q, "hours", 24, 1, 24 * 30);
                 let max = int_param(&q, "max", 1200, 100, 5000) as usize;
-                json_resp(200, &app.history_json(hours, max))
+                if let Some(start) = q.get("start") {
+                    let today = crate::session::business_today(Local::now());
+                    let start = match start.as_str() {
+                        "all" => None,
+                        s => match calendar_date(s) {
+                            Some(d) => Some(d),
+                            None => return respond_bad_date(request),
+                        },
+                    };
+                    let end = match q.get("end") {
+                        None => today,
+                        Some(s) => match calendar_date(s) {
+                            Some(d) => d,
+                            None => return respond_bad_date(request),
+                        },
+                    };
+                    match crate::history::period(&app.cfg, start, end, max) {
+                        Ok(data) => json_resp(200, &data),
+                        Err(e) => json_resp(400, &json!({"error": e.to_string()})),
+                    }
+                } else {
+                    json_resp(200, &app.history_json(hours, max))
+                }
             }
             "/history.csv" => {
                 let days = int_param(&q, "days", 7, 1, 30);
@@ -160,7 +183,10 @@ fn handle(mut request: Request, app: &App) {
             }
             "/week" => {
                 let start = q.get("start").map(String::as_str);
-                let days = int_param(&q, "days", 7, 1, 60);
+                if start.is_some_and(|s| calendar_date(s).is_none()) {
+                    return respond_bad_date(request);
+                }
+                let days = int_param(&q, "days", 7, 1, 366);
                 json_resp(200, &app.week_json(start, days))
             }
             "/chart" => {
@@ -475,6 +501,15 @@ fn split_query(url: &str) -> (&str, HashMap<String, String>) {
         map.insert(k.to_string(), v.to_string());
     }
     (route, map)
+}
+
+fn calendar_date(s: &str) -> Option<chrono::NaiveDate> {
+    if s.len() != 10 { return None; }
+    chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()
+}
+
+fn respond_bad_date(request: Request) {
+    let _ = request.respond(json_resp(400, &json!({"error": "日期应为 YYYY-MM-DD"})));
 }
 
 fn int_param(q: &HashMap<String, String>, key: &str, default: i64, min: i64, max: i64) -> i64 {
