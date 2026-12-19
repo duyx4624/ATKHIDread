@@ -22,9 +22,10 @@
   <div class="panel" data-zoom="curve">
     <div class="ph"><span>电量曲线 · 近 7 天</span><a class="more" href="#" data-zoom="curve">浏览历史</a></div>
     <canvas id="curve-thumb"></canvas>
+    <div class="heat-sum" id="curve-sum"></div>
   </div>
   <div class="panel" data-zoom="daily">
-    <div class="ph"><span>每日使用</span><a class="more" href="#" data-zoom="daily">双击放大</a></div>
+    <div class="ph"><span>每日使用 · 近 7 天</span><a class="more" href="#" data-zoom="daily">浏览历史</a></div>
     <table class="mini"><thead><tr><th>日期</th><th>在线</th><th>首次</th><th>末次</th></tr></thead>
       <tbody id="daily-body"><tr><td colspan="4" style="color:#8b98a5">加载中…</td></tr></tbody></table>
   </div>
@@ -127,7 +128,7 @@
 
 <footer>
   <a href="/?zoom=curve">电量曲线</a>
-  <a href="/daily?days=14">每日表</a>
+  <a href="/?zoom=daily">每日表</a>
   <a href="/cycles">周期记录</a>
   <a href="/daily.csv?days=14">导出每日 CSV</a>
   <a href="/history.csv?days=7">导出历史 CSV</a>

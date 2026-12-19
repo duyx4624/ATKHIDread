@@ -1,13 +1,13 @@
 :root{--bg:#f6f8fb;--card:#fff;--line:#e3e9f0;--text:#111827;--sub:#5b6b7c;--accent:#185fa5;--ok:#3b6d11;--bad:#a32d2d}
 *{box-sizing:border-box}
 body{margin:0;padding:28px 20px 60px;background:var(--bg);color:var(--text);font:14px/1.6 system-ui,"Segoe UI",sans-serif}
-.wrap{max-width:860px;margin:0 auto}
+.wrap{max-width:1280px;margin:0 auto}
 header{display:flex;align-items:center;gap:10px;margin-bottom:18px}
 h1{font-size:18px;font-weight:600;margin:0}
 .badge{font-size:12px;padding:2px 8px;border-radius:999px;border:1px solid var(--line);color:var(--sub);background:#fff}
 .badge.on{color:var(--ok);border-color:#c0dd97;background:#eaf3de}
 .badge.off{color:var(--bad);border-color:#f7c1c1;background:#fcebeb}
-.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin-bottom:22px}
+.cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:22px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
 .card .k{font-size:12px;color:var(--sub);margin-bottom:2px}
 .card .v{font-size:26px;font-weight:600;line-height:1.2}
@@ -44,13 +44,12 @@ button:disabled{opacity:.55;cursor:default}
 footer{margin-top:18px;font-size:12px;color:var(--sub)}
 footer a{color:var(--accent);text-decoration:none;margin-right:10px}
 .panels{display:grid;grid-template-columns:1.55fr 1fr;gap:12px;margin-bottom:22px}
-.panel{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 14px;cursor:zoom-in}
+.panel{min-width:0;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 14px;cursor:zoom-in}
 .panel.week{grid-column:1/-1}
 .panel[data-zoom="curve"]{display:flex;flex-direction:column}
-#curve-thumb{width:100%;flex:1;min-height:120px}
+#curve-thumb{display:block;width:100%;height:170px;min-height:0;flex:1}
 .ph{display:flex;justify-content:space-between;align-items:center;font-size:12px;color:var(--sub);margin-bottom:8px}
 .ph .more{color:var(--accent);text-decoration:none;font-size:11px}
-#curve-thumb{width:100%;height:150px;display:block}
 #week-thumb{width:100%;display:block}
 .week-bar{display:flex;align-items:center;gap:10px;margin-bottom:10px;font-size:12px;color:var(--sub)}
 .week-bar button{all:unset;cursor:pointer;padding:3px 10px;border:1px solid var(--line);border-radius:8px;color:var(--sub)}
@@ -90,7 +89,12 @@ footer a{color:var(--accent);text-decoration:none;margin-right:10px}
 .stats-line{font-size:12px;color:var(--sub);margin-bottom:10px}
 .heat-tip{position:absolute;transform:translate(-50%,-115%);background:#111827;color:#fff;font-size:12px;padding:6px 10px;border-radius:8px;white-space:nowrap;pointer-events:none;display:none;z-index:10;box-shadow:0 6px 16px rgba(0,0,0,.25)}
 .heat-tip b{color:#7fb2e5}
-@media(max-width:760px){.panels{grid-template-columns:1fr}}
+@media(max-width:760px){
+  .panels{grid-template-columns:minmax(0,1fr)}
+  .cards{grid-template-columns:repeat(2,minmax(0,1fr))}
+  #curve-thumb{flex:none;height:200px}
+  body{padding:16px 12px 36px}
+}
 #toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%) translateY(20px);background:#111827;color:#fff;padding:10px 16px;border-radius:10px;font-size:13px;opacity:0;transition:.25s;pointer-events:none}
 #toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
 #toast.err{background:var(--bad)}
@@ -106,6 +110,45 @@ footer a{color:var(--accent);text-decoration:none;margin-right:10px}
 .compare b{text-align:right;font-weight:500}
 #recent-bar{background:var(--accent)}
 @media(max-width:600px){.insights{grid-template-columns:1fr}.panels{grid-template-columns:minmax(0,1fr)}}
+
+/* 宽屏上时段和曲线并排，每日表与续航分析占第二行。 */
+@media(min-width:1000px){
+  .panels{grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+  .panel.week,.panel.insights{grid-column:auto}
+  .panel{padding:16px 18px}
+  .panel .ph{font-size:13px}
+  .panel .more{font-size:12px}
+  .mini{font-size:13px}
+  #curve-thumb{height:280px;flex:none}
+  .insights{align-content:center;row-gap:22px}
+  .insights strong{font-size:21px}
+  .insights details{padding-top:14px}
+  .insights details[open]{align-self:start}
+  .panel[data-zoom="daily"] .mini td{padding-block:4px}
+}
+@media(min-width:761px) and (max-width:999px){
+  .panels{grid-template-columns:minmax(0,1.35fr) minmax(300px,1fr)}
+}
+.day-link{border:0;background:none;color:var(--accent);font:inherit;cursor:pointer;padding:0}
+tr[data-day]{cursor:pointer;font-variant-numeric:tabular-nums}
+tr[data-day]:hover,tr[data-day]:focus-within{background:#f1f7fd}
+tr[data-day]:hover .day-link{text-decoration:underline}
+.daily-meter{display:block;min-width:55px;background:linear-gradient(90deg,#d8ebfe var(--used),transparent var(--used));padding:0 5px;border-radius:3px}
+#daily-scroll{max-height:calc(88vh - 228px);min-height:100px;overflow:auto}
+.modal-box .daily-table{border-collapse:separate;border-spacing:0}
+.daily-table thead th{position:sticky;top:0;background:white;z-index:1}
+.daily-table tbody td{padding:6px;border-bottom:1px solid #eff3f7}
+.daily-table td:nth-child(3){width:24%}
+#period-info a{float:right;margin-left:12px;color:var(--accent);text-decoration:none}
+#period-info a:hover{text-decoration:underline}
+@media(max-width:720px){
+  #period-info a{display:block;margin-left:0;float:none}
+  #daily-scroll{max-height:calc(96vh - 290px)}
+  #period-tabs.daily-tabs{grid-template-columns:repeat(5,minmax(0,1fr));gap:4px}
+  #period-tabs.daily-tabs button{padding-inline:1px}
+  .daily-table tr>:first-child{position:sticky;left:0;background:white;z-index:1}
+  .daily-table thead tr>:first-child{z-index:2}
+}
 
 /* 历史浏览 */
 #period-tabs,.period-nav,#date-fields,.calendar-caption,#scale{display:flex;flex-wrap:wrap;align-items:center;gap:8px}

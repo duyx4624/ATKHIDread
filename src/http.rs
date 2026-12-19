@@ -129,9 +129,21 @@ fn handle(mut request: Request, app: &App) {
                     .unwrap_or_else(|| Local::now().format("%Y-%m-%d").to_string());
                 json_resp(200, &app.sessions_json(&day))
             }
-            "/daily" => {
-                let days = int_param(&q, "days", 14, 1, 90);
-                json_resp(200, &app.daily_json(days))
+            "/daily" | "/daily.csv" => {
+                let start = match q.get("start") {
+                    Some(s) => match calendar_date(s) {
+                        Some(d) => Some(d),
+                        None => return respond_bad_date(request),
+                    },
+                    None => None,
+                };
+                let days = int_param(&q, "days", 14, 1, 366);
+                let data = app.daily_json(start, days);
+                if route == "/daily.csv" {
+                    csv_resp(daily_csv(&data), "hidread-daily.csv")
+                } else {
+                    json_resp(200, &data)
+                }
             }
             "/history" => {
                 let hours = int_param(&q, "hours", 24, 1, 24 * 30);
@@ -163,10 +175,6 @@ fn handle(mut request: Request, app: &App) {
             "/history.csv" => {
                 let days = int_param(&q, "days", 7, 1, 30);
                 csv_resp(history_csv(&app.cfg, days), "hidread-history.csv")
-            }
-            "/daily.csv" => {
-                let days = int_param(&q, "days", 14, 1, 90);
-                csv_resp(daily_csv(app, days), "hidread-daily.csv")
             }
             "/events" => {
                 let days = int_param(&q, "days", 7, 1, 30);
@@ -574,8 +582,7 @@ fn history_csv(cfg: &Config, days: i64) -> String {
     out
 }
 
-fn daily_csv(app: &App, days: i64) -> String {
-    let v = app.daily_json(days);
+fn daily_csv(v: &Value) -> String {
     let mut out = String::from(
         "date,sessions,online_s,online_text,offline_s,first_wake,last_sleep,longest_s,level_first,level_last,level_min,level_max,wired_s\n",
     );

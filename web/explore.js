@@ -27,14 +27,17 @@ function stopExplorer(){
   explorerCleanup?.();
   explorerCleanup=null;
 }
-function openExplorer(kind,range){
+function openExplorer(kind,range,selectedDate){
   stopExplorer();
   const today=businessKey(new Date());
-  const curve=kind==='curve';
-  const presets=curve
+  const curve=kind==='curve',daily=kind==='daily';
+  const title=daily?'每日使用':curve?'电量曲线':'使用时段';
+  const presets=daily
+    ? [['7','近 7 天'],['14','近 14 天'],['30','近 30 天'],['month','按月'],['year','按年']]
+    : curve
     ? [['1','1 天'],['3','3 天'],['7','7 天'],['30','30 天'],['90','90 天'],['180','半年'],['365','一年'],['all','全部']]
     : [['week','本周'],['30','近 30 天'],['month','按月'],['year','按年']];
-  const initial=presets.some(([v])=>v===range)?range:(curve?'7':'30');
+  const initial=presets.some(([v])=>v===range)?range:(daily?'14':curve?'7':'30');
   let state, previous, controller, cleanup, full=false;
   function clear(){
     controller?.abort();
@@ -77,7 +80,10 @@ function openExplorer(kind,range){
   }
   function detail(date){
     if(date>today)return;
-    if(!state.detail)previous=state;
+    if(!state.detail){
+      previous=state;
+      if(daily)previous.scroll=$('daily-scroll')?.scrollTop||0;
+    }
     show({mode:'1',start:date,end:date,detail:true});
   }
   function latest(){
@@ -87,12 +93,13 @@ function openExplorer(kind,range){
       show({mode:'custom',start:shiftDay(today,1-days),end:today});
     }else show(period(state.mode,today));
   }
-  openModal(curve?'电量曲线':'使用时段',body=>{
+  openModal(title,body=>{
     body.innerHTML='<div class="range-tabs" id="period-tabs"></div>'
       +'<div class="period-nav"><button id="back-view">← 返回</button><button id="earlier">‹ 上一段</button>'
       +'<div id="date-fields"></div><button id="later">下一段 ›</button>'
       +'<button id="latest">回到最近</button><label id="axis-option"><input type="checkbox" id="full-axis">完整 24 小时</label></div>'
       +'<div id="period-info" class="stats-line" role="status"></div><div id="period-plot"></div>';
+    if(daily)$('period-tabs').classList.add('daily-tabs');
     for(const [v,label] of presets){
       const tab=document.createElement('button');
       tab.dataset.mode=v;
@@ -105,17 +112,20 @@ function openExplorer(kind,range){
     $('latest').onclick=latest;
     $('back-view').onclick=()=>show(previous);
     $('full-axis').onchange=e=>{full=e.target.checked;show(state);};
-    show(period(initial,today));
+    if(selectedDate){
+      previous=period(initial,today);
+      show({mode:'1',start:selectedDate,end:selectedDate,detail:true});
+    }else show(period(initial,today));
   });
 
   function controls(){
     const {mode,start,end}=state;
     const single=mode==='1';
     $('modal-body').parentElement.scrollTop=0;
-    $('modal-title').textContent=single?'单日详情 · 电量与使用时段':curve?'电量曲线':'使用时段';
+    $('modal-title').textContent=single?'单日详情 · 电量与使用时段':title;
     $('period-tabs').hidden=!!state.detail;
     $('back-view').hidden=!state.detail;
-    $('axis-option').hidden=curve||single||mode==='year';
+    $('axis-option').hidden=curve||daily||single||mode==='year';
     $('earlier').disabled=start==='all'||start<'1001-01-01';
     $('later').disabled=end>=today;
     $('earlier').textContent='‹ 上一'+(single?'天':mode==='year'?'年':mode==='month'?'月':mode==='week'?'周':'段');
@@ -138,7 +148,7 @@ function openExplorer(kind,range){
       const size=year?4:7;
       const pick=field(year?'number':'month',start.slice(0,size),year?'年份':'月份',today.slice(0,size));
       pick.onchange=()=>{if(pick.reportValidity())show(period(mode,pick.value+(year?'-01-01':'-01')));};
-    }else if(!curve||single){
+    }else if((!curve&&!daily)||single){
       const pick=field('date',end>today?today:end,'跳转日期',today);
       pick.onchange=()=>{
         if(!pick.reportValidity())return;
@@ -154,7 +164,8 @@ function openExplorer(kind,range){
       go.onclick=()=>{
         if(!a.reportValidity()||!b.reportValidity())return;
         if(a.value>b.value){toast('起始日期不能晚于结束日期',true);return;}
-        show({mode:a.value===b.value?'1':'custom',start:a.value,end:b.value});
+        if(daily && dayCount(a.value,b.value)>366){toast('一次最多查看 366 天，可翻页查看更早记录',true);return;}
+        show({mode:!daily&&a.value===b.value?'1':'custom',start:a.value,end:b.value});
       };
       fields.append(go);
     }
@@ -177,6 +188,25 @@ function openExplorer(kind,range){
       return r.json();
     }
     try{
+      if(daily&&!single){
+        const query='?start='+start+'&days='+dayCount(start,end);
+        const {days}=await get('/daily'+query);
+        if(signal.aborted)return;
+        const total=days.reduce((sum,d)=>sum+d.online_s,0);
+        const active=days.filter(d=>d.online_s>0).length;
+        info.textContent=start+' 至 '+(days.at(-1)?.date||end)+' · 合计 '+fmtDur(total)
+          +' · 日均 '+fmtDur(total/Math.max(days.length,1))+' · 使用 '+active+' 天';
+        const link=document.createElement('a');
+        link.href='/daily.csv'+query;
+        link.textContent='导出当前范围 CSV';
+        info.append(link);
+        plot.innerHTML='<div id="daily-scroll"><table class="daily-table"><thead><tr>'
+          +'<th>日期</th><th>唤醒</th><th>在线</th><th>首次</th><th>末次</th><th>最长会话</th>'
+          +'<th>电量范围</th><th>有线</th></tr></thead><tbody id="m-daily"></tbody></table></div>';
+        renderDaily($('m-daily'),days.slice().reverse(),true,detail);
+        $('daily-scroll').scrollTop=next.scroll||0;
+        return;
+      }
       const [h,w]=await Promise.all([
         (curve||single)?get('/history?start='+start+'&end='+end+'&max=3500'):null,
         (!curve||single)?get('/week?start='+start+'&days='+dayCount(start,end)):null

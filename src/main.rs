@@ -381,7 +381,7 @@ fn cmd_daily(args: &[String]) -> Result<()> {
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(14);
     let app = App::new_readonly(cfg)?;
-    let v = app.daily_json(days);
+    let v = app.daily_json(None, days);
 
     println!("日期        唤醒  在线    首次   末次   电量 首/末/低/高  有线");
     for d in v["days"].as_array().cloned().unwrap_or_default() {

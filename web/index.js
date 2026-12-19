@@ -235,7 +235,8 @@ function fitCanvas(cv,h){
   return {ctx,w,hh};
 }
 function drawCurve(cv,points,axes,windowData){
-  const {ctx,w:W,hh:H}=fitCanvas(cv,axes?380:0);
+  const preview=cv.id==='curve-thumb';
+  const {ctx,w:W,hh:H}=fitCanvas(cv,axes&&!preview?380:0);
   ctx.clearRect(0,0,W,H);
   const padL=axes?42:4,padB=axes?26:4,padT=axes?14:6,padR=axes?14:8;
   const pts=points.filter(p=>p.level!==null);
@@ -373,7 +374,7 @@ function drawCurve(cv,points,axes,windowData){
   ctx.setLineDash([]);
   cv._curve={points,axes,x,y,W,H};
   cv.timeAt=px=>Math.floor(t0+(px-padL)/(W-padL-padR)*(t1-t0));
-  if(axes)mountCurveHover(cv);
+  if(axes&&!preview)mountCurveHover(cv);
 }
 function mountCurveHover(cv){
   const host=cv.parentElement;
@@ -669,18 +670,23 @@ function fitOn(cv,fn){
   cv._ro.observe(cv);
 }
 
-function renderDaily(tbody,days,full){
+function renderDaily(tbody,days,full,openDay){
+  const peak=Math.max(1,...days.map(d=>d.online_s));
   tbody.innerHTML=days.map(d=>{
-    if(full){
-      return `<tr><td>${d.date}</td><td class="n">${d.sessions}</td><td class="n">${d.online_text}</td>`
-        +`<td class="n">${d.first_wake||'--'}</td><td class="n">${d.last_sleep||'--'}</td>`
-        +`<td class="n">${d.longest_s?Math.round(d.longest_s/60)+'m':'--'}</td>`
-        +`<td class="n">${d.level.min??'--'}–${d.level.max??'--'}%</td>`
-        +`<td class="n">${d.wired_s?Math.round(d.wired_s/60)+'m':'--'}</td></tr>`;
-    }
-    return `<tr><td>${d.date.slice(5)}</td><td class="n">${d.online_text}</td>`
-      +`<td class="n">${d.first_wake||'--'}</td><td class="n">${d.last_sleep||'--'}</td></tr>`;
+    const date='<button type="button" class="day-link" aria-label="查看 '+d.date+' 详情">'+(full?d.date:d.date.slice(5))+'</button>';
+    const online='<td class="n"><span class="daily-meter" style="--used:'+100*d.online_s/peak+'%">'+d.online_text+'</span></td>';
+    const usage=online+'<td class="n">'+(d.first_wake||'—')+'</td><td class="n">'+(d.last_sleep||'—')+'</td>';
+    const level=d.level.min==null?'—':d.level.min===d.level.max?d.level.min+'%':d.level.min+'–'+d.level.max+'%';
+    const duration=s=>s>=60?fmtDur(s):s?s+'s':'—';
+    return '<tr data-day="'+d.date+'"><td>'+date+'</td>'
+      +(full?'<td class="n">'+d.sessions+'</td>':'')+usage
+      +(full?'<td class="n">'+duration(d.longest_s)+'</td><td class="n">'+level+'</td><td class="n">'+duration(d.wired_s)+'</td>':'')
+      +'</tr>';
   }).join('');
+  tbody.onclick=e=>{
+    const row=e.target.closest('tr[data-day]');
+    if(row)openDay(row.dataset.day);
+  };
 }
 function fmtDur(s){s=Math.round(s);let h=Math.floor(s/3600),m=Math.round((s%3600)/60);if(m===60){h++;m=0;}return h?h+'h'+String(m).padStart(2,'0')+'m':m+'m';}
 // 周期记录：放电 / 充电混排，接口已按结束时间倒序
@@ -733,10 +739,12 @@ async function loadPanels(){
     const dailyCache=d.days.slice().reverse();
     const thumb=$('curve-thumb');
     const bounds={from_s:Date.parse(h.from)/1000,until_s:Date.parse(h.to)/1000};
-    const draw=()=>drawCurve(thumb,h.points,false,bounds);
+    $('curve-sum').textContent=h.stats.min==null?'暂无电量记录':
+      '最低 '+h.stats.min+'% · 最高 '+h.stats.max+'% · 蓝色为无线，橙色为有线';
+    const draw=()=>drawCurve(thumb,h.points,true,bounds);
     draw();
     fitOn(thumb,draw);
-    renderDaily($('daily-body'),dailyCache,false);
+    renderDaily($('daily-body'),dailyCache,false,date=>openExplorer('daily','7',date));
     lastWeek=w;
     drawWeek($('week-thumb'),w,280);
     fitOn($('week-thumb'),()=>{if(lastWeek)drawWeek($('week-thumb'),lastWeek,280);});
@@ -766,14 +774,8 @@ $('modal-close').addEventListener('click',closeModal);
 $('modal').addEventListener('click',e=>{if(e.target.id==='modal')closeModal();});
 document.addEventListener('keydown',e=>{if(e.key==='Escape')closeModal();});
 async function zoom(kind,range){
-  if(kind==='curve'||kind==='week'){
+  if(['curve','week','daily'].includes(kind)){
     openExplorer(kind,range);
-  }else if(kind==='daily'){
-    const d=await fetch('/daily?days=14',{cache:'no-store'}).then(r=>r.json());
-    openModal('每日使用表 · 最近 14 天',body=>{
-      body.innerHTML='<table><thead><tr><th>日期</th><th>唤醒</th><th>在线</th><th>首次</th><th>末次</th><th>最长</th><th>电量</th><th>有线</th></tr></thead><tbody id="m-daily"></tbody></table>';
-      renderDaily(body.querySelector('#m-daily'),d.days.slice().reverse(),true);
-    });
   }else if(kind==='cycles'){
     const data=await fetch('/cycles?limit=100',{cache:'no-store'}).then(r=>r.json());
     const all=data.history||[];
@@ -807,7 +809,7 @@ document.querySelectorAll('.more[data-zoom]').forEach(el=>{
 });
 document.querySelectorAll('.panel[data-zoom]').forEach(el=>{
   el.addEventListener('dblclick',e=>{
-    if(e.target.closest('.more'))return;
+    if(e.target.closest('.more,tr[data-day]'))return;
     e.preventDefault();zoom(el.dataset.zoom);
   });
 });

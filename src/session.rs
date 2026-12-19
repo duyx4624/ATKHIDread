@@ -592,7 +592,16 @@ impl SessionStore {
     /// `now` 显式传入，便于测试固定"今天"。`daily` 只是它的当前时间版本。
     fn daily_until(&self, cfg: &Config, days: i64, now: DateTime<Local>) -> Vec<Value> {
         let days = days.clamp(1, 400);
+        let start = business_today(now) - ChronoDuration::days(days - 1);
+        self.daily_from(cfg, start, days, now)
+    }
+
+    /// 只返回已开始的业务日，避免将本月或本年未来的日期计为零使用。
+    pub fn daily_from(
+        &self, cfg: &Config, start: NaiveDate, days: i64, now: DateTime<Local>,
+    ) -> Vec<Value> {
         let today = business_today(now);
+        let days = days.clamp(1, 400).min((today - start).num_days() + 1);
         let mut out = Vec::new();
 
         // 只读一次 sessions.csv：之前是每天读一遍，90 天视图要读 90 次
@@ -605,8 +614,8 @@ impl SessionStore {
             })
             .collect();
 
-        for offset in (0..days).rev() {
-            let day = today - ChronoDuration::days(offset);
+        for offset in 0..days {
+            let day = start + ChronoDuration::days(offset);
             let date = day.format("%Y-%m-%d").to_string();
             let Some(d0) = business_day_start(day) else {
                 continue;
@@ -727,6 +736,28 @@ mod tests {
             ),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn historical_daily_range_stops_at_today_and_reads_the_next_morning() {
+        let c = cfg("daily-start");
+        let day = NaiveDate::from_ymd_opt(2024, 2, 29).unwrap();
+        let next = day.succ_opt().unwrap();
+        append_session(&c, 1, at(day, 23, 0), at(next, 5, 0), "no_reply");
+        let p = at(next, 3, 45);
+        util::append_line(&c.history_path("2024-03-01"),
+            &format!("{},{},74,0,online,12", util::rfc3339(p), util::unix(p))).unwrap();
+        let s = SessionStore::load(&c);
+        let now = at(next, 6, 0);
+        let past = s.daily_from(&c, day, 1, now);
+        assert_eq!(past[0]["date"], "2024-02-29");
+        assert_eq!(past[0]["level"]["min"], 74);
+        assert_eq!(past[0]["online_s"], 5 * 3600);
+        let days = s.daily_from(&c, day, 31, now);
+        assert_eq!(days.len(), 2);
+        assert_eq!(days[1]["online_s"], 3600);
+        assert_eq!(days, s.daily_until(&c, 2, now));
+        assert!(s.daily_from(&c, next.succ_opt().unwrap(), 7, now).is_empty());
     }
 
     #[test]

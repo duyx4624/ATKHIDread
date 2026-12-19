@@ -620,9 +620,13 @@ impl App {
         })
     }
 
-    pub fn daily_json(&self, days: i64) -> Value {
+    pub fn daily_json(&self, start: Option<chrono::NaiveDate>, days: i64) -> Value {
         let store = { self.inner.lock().unwrap().sessions.clone() };
-        json!({ "days": store.daily(&self.cfg, days) })
+        let rows = match start {
+            Some(date) => store.daily_from(&self.cfg, date, days, Local::now()),
+            None => store.daily(&self.cfg, days),
+        };
+        json!({ "days": rows })
     }
 
     /// 周视图：7 天的会话区间 + 自学习出来的时间轴范围。
