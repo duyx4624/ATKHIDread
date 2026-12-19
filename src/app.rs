@@ -95,6 +95,7 @@ pub struct App {
     pub settings: Config,
     pub started: DateTime<Local>,
     inner: Mutex<Inner>,
+    backup_status: Mutex<String>,
     device: Mutex<Option<Opened>>,
     /// 上一次实际等待的秒数（含抖动），用于盲区补偿的"半拍"
     last_gap_s: AtomicU64,
@@ -163,6 +164,7 @@ impl App {
             settings,
             started,
             inner: Mutex::new(inner),
+            backup_status: Mutex::new("正在检查备份…".into()),
             device: Mutex::new(None),
             last_gap_s: AtomicU64::new(0),
             fail_gap_s: AtomicU64::new(0),
@@ -764,6 +766,10 @@ impl App {
         })
     }
 
+    pub fn set_backup_status(&self, status: String) {
+        *self.backup_status.lock().unwrap() = status;
+    }
+
     pub fn cycles_json(&self, limit: usize) -> Value {
         let now = Local::now();
         let (level, cycles, sessions) = {
@@ -777,6 +783,7 @@ impl App {
             "charge": cycles.charge_json(now),
             "history": CycleStore::history_from(&rows, limit),
             "stats": CycleStore::stats_from(&rows),
+            "backup_status": self.backup_status.lock().unwrap().clone(),
             "insights": crate::insights::summarize(&rows, sessions.mean_daily_hours(&self.cfg, now)),
         })
     }

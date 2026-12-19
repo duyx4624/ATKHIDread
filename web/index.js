@@ -720,6 +720,7 @@ async function loadPanels(){
       fetch('/cycles?limit=100',{cache:'no-store'}).then(r=>r.json()).catch(()=>null)
     ]);
     renderInsights(cy?.insights ?? null);
+    $('backup-status').textContent=cy?.backup_status || '暂时无法读取备份状态';
     const dailyCache=d.days.slice().reverse();
     drawCurve($('curve-thumb'),h.points,false);
     renderDaily($('daily-body'),dailyCache,false);

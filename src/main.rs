@@ -4,6 +4,7 @@
 mod app;
 mod atk;
 mod autostart;
+mod backup;
 mod config;
 mod cycle;
 mod hid;
@@ -105,7 +106,6 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     }
 
     let app = Arc::new(App::new(cfg.clone())?);
-    history::History::purge(&cfg);
     app.warmup();
 
     let ticker = Arc::clone(&app);
@@ -113,18 +113,28 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     std::thread::Builder::new()
         .name("hidread-tick".into())
         .spawn(move || {
-            // 数据上限是长期运行的约束：每天跨日时清一次，而不是只在启动时清
-            let mut purge_day = Local::now().date_naive();
+            // 首次预热后和跨日时先备份再清理。失败不影响采样，稍后重试。
+            let mut checked = None;
+            let mut retry = None;
             loop {
-                let wait = ticker.next_interval_s();
-                std::thread::sleep(Duration::from_secs(wait));
-                ticker.tick();
-
                 let today = Local::now().date_naive();
-                if today != purge_day {
-                    purge_day = today;
-                    history::History::purge(&ticker.cfg);
+                if checked != Some(today) && retry.is_none_or(|t| std::time::Instant::now() >= t) {
+                    match backup::run(&ticker.cfg, &ticker.settings, today) {
+                        Ok(day) => {
+                            ticker.set_backup_status(format!("最近账本备份 {day}"));
+                            history::History::purge(&ticker.cfg);
+                            checked = Some(today);
+                            retry = None;
+                        }
+                        Err(e) => {
+                            eprintln!("自动备份失败：{e:#}");
+                            ticker.set_backup_status("自动备份失败，稍后重试，请检查日志".into());
+                            retry = Some(std::time::Instant::now() + Duration::from_secs(3600));
+                        }
+                    }
                 }
+                std::thread::sleep(Duration::from_secs(ticker.next_interval_s()));
+                ticker.tick();
             }
         })?;
 

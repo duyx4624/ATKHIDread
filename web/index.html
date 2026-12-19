@@ -85,7 +85,9 @@
       <span class="hint">数值变化时会立即补点</span></label>
     <label>数据上限（MB）<input type="number" data-key="data_max_mb" min="16" max="10240">
       <span class="hint">超过上限时从最旧的曲线/事件文件开始清理，最近 7 天始终保留</span></label>
-  </div></fieldset>
+  </div>
+  <div class="heat-sum"><span id="backup-status">正在检查备份…</span> · 数据目录下的 backups 文件夹保留最近 6 份周备份和近 12 个月的历史采样，不计入上方数据上限。</div>
+  </fieldset>
 
   <fieldset><legend>周期记录</legend><div class="grid">
     <label>满电出发阈值（%）<input type="number" data-key="cycle_full_level" min="1" max="100">
