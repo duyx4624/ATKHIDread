@@ -340,7 +340,7 @@ impl Device {
                 }
                 match self.read_report(per_read.min(remain)) {
                     Ok(Some(buf)) => {
-                        if atk::is_valid(&buf) {
+                        if atk::parse(&buf).is_some() {
                             return Ok(Exchange::Valid(buf));
                         }
                         last = Some(buf);

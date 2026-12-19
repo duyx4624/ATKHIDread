@@ -263,6 +263,11 @@ impl SessionStore {
     /// 待确认的会话按「最后观测」收尾：那之后的空档没有证据算在线。
     fn all(&self, cfg: &Config) -> Vec<Session> {
         let mut v = Self::closed(cfg);
+        // 读取快照后，节拍线程可能已将同一会话归档。以已落盘的终点为准。
+        let active = self.open.as_ref().or_else(|| self.resume.as_ref().map(|(s, _)| s));
+        if active.is_some_and(|s| v.iter().any(|row| row.id == s.id)) {
+            return v;
+        }
         if let Some(s) = &self.open {
             v.push(s.clone());
         }
@@ -488,35 +493,14 @@ impl SessionStore {
         to: i64,
         now: DateTime<Local>,
     ) -> Vec<(i64, i64)> {
-        let mut out: Vec<(i64, i64)> = util::read_rows(&cfg.sessions_path())
+        let mut out: Vec<(i64, i64)> = self.all(cfg)
             .into_iter()
-            .filter(|r| r.len() >= 7 && r[0] != "session_id")
-            .filter_map(|r| {
-                let s = r[2].parse::<i64>().ok()?;
-                let e = r[4].parse::<i64>().ok()?;
-                if e <= from || s >= to {
-                    None
-                } else {
-                    Some((s.max(from), e.min(to)))
-                }
+            .filter_map(|s| {
+                let a = s.wake_at.timestamp().max(from);
+                let b = s.sleep_at.unwrap_or(now).timestamp().min(to);
+                (b > a).then_some((a, b))
             })
             .collect();
-
-        if let Some(s) = &self.open {
-            let a = s.wake_at.timestamp();
-            let b = now.timestamp();
-            if b > from && a < to {
-                out.push((a.max(from), b.min(to)));
-            }
-        }
-        if let Some((s, last)) = &self.resume {
-            let a = s.wake_at.timestamp();
-            let b = last.timestamp();
-            if b > from && a < to {
-                out.push((a.max(from), b.min(to)));
-            }
-        }
-
         out.sort();
         out
     }
@@ -646,7 +630,7 @@ impl SessionStore {
 
             let online: i64 = spans
                 .iter()
-                .map(|&(a, b)| (b.min(d1) - a.max(d0)).max(0))
+                .map(|&(a, b)| (b.min(win_end) - a.max(d0)).max(0))
                 .sum();
 
             let sessions: Vec<&Session> = all
@@ -672,45 +656,30 @@ impl SessionStore {
                 .max()
                 .map(|t| t.format("%H:%M").to_string());
 
-            // 电量/有线要读到业务日结束（次日 04:00），否则 00:00–04:00 这段
-            // 的有效采样会被漏掉：前一天的业务日尾巴正是别的日期的文件
-            let win_to = DateTime::from_timestamp(win_end, 0)
+            // 读入边界两侧的相邻点，电量按点归属，有线时长按区间裁剪。
+            let cap = cfg.history_interval_s as i64 + cfg.tick_s.max(5) as i64;
+            let local = |ts| DateTime::from_timestamp(ts, 0)
                 .map(|t| t.with_timezone(&Local))
                 .unwrap_or(now);
             let points = crate::history::History::load_range(
-                cfg,
-                DateTime::from_timestamp(d0, 0)
-                    .map(|t| t.with_timezone(&Local))
-                    .unwrap_or(now),
-                win_to,
+                cfg, local(d0 - cap), local(d1 + cap).min(now),
             );
-            // 电量归属按半开区间 [d0, d1)：恰好落在 04:00 的点只属于新的一天。
-            // 但**有线时长**要用这个点当右端点——03:55 有线、04:00 拔线，
-            // 那 5 分钟属于前一天。两者口径不同，不能一刀切地过滤掉。
-            let own = |p: &crate::history::Point| p.at.timestamp() < d1;
+            let levels: Vec<u8> = points.iter()
+                .filter(|p| (d0..d1).contains(&p.at.timestamp()))
+                .filter_map(|p| p.level)
+                .collect();
 
-            let levels: Vec<u8> = points.iter().filter(|p| own(p)).filter_map(|p| p.level).collect();
-
-            // 有线时长按"相邻采样点的时间差"累计，而不是"行数 × tick"：
-            // 历史行只在值变化或基线间隔才写，稳定插线时行数远少于 tick 数。
-            //
-            // 上限给「基线 + 一拍」而不是硬 clamp 到基线：采样间隔本身带 ±10% 抖动，
-            // 300 s 的基线常被拉到 327 s，截平后每段少算几十秒，两小时充电就少 2 分钟。
-            let cap = cfg.history_interval_s as i64 + cfg.tick_s.max(5) as i64;
             let mut wired_s = 0i64;
-            for w in points.windows(2) {
-                // 左端点必须在业务日内；右端点允许是恰好 04:00 的那一个
-                if w[0].wired && w[0].online && own(&w[0]) {
-                    let step = (w[1].at - w[0].at).num_seconds();
-                    wired_s += step.clamp(0, cap);
+            for (i, p) in points.iter().enumerate() {
+                if !p.wired || !p.online {
+                    continue;
                 }
-            }
-            // 末点外推：只推到这里还剩多少时间，别把一个完整节拍糊到业务日之外
-            if let Some(last) = points.last() {
-                if last.wired && last.online && own(last) {
-                    let tail = (win_end - last.at.timestamp()).clamp(0, cfg.tick_s as i64);
-                    wired_s += tail;
-                }
+                let start = p.at.timestamp();
+                // 基线间隔允许一拍抖动，末点最多外推一拍。
+                let end = points.get(i + 1)
+                    .map(|next| next.at.timestamp().min(start + cap))
+                    .unwrap_or(start + cfg.tick_s as i64);
+                wired_s += (end.min(win_end) - start.max(d0)).max(0);
             }
 
             out.push(json!({
@@ -718,7 +687,7 @@ impl SessionStore {
                 "sessions": sessions.len(),
                 "online_s": online,
                 "online_text": util::dur_text(online),
-                "offline_s": (d1 - d0 - online).max(0),
+                "offline_s": (win_end - d0 - online).max(0),
                 "first_wake": first_wake,
                 "last_sleep": last_sleep,
                 "longest_s": longest,
@@ -1111,6 +1080,34 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0][6], "service_stop");
         assert!(!c.session_state_path().exists(), "归档成功后才清快照");
+    }
+
+    #[test]
+    fn archived_session_wins_over_previous_snapshot() {
+        let c = cfg("snapshot");
+        let mut store = SessionStore::load(&c);
+        let now = Local::now();
+        store.ensure_open(&c, now - ChronoDuration::minutes(5)).unwrap();
+        let snapshot = store.clone();
+        store.close(&c, now, "no_reply").unwrap();
+        assert_eq!(snapshot.all(&c).len(), 1);
+        assert_eq!(snapshot.spans_between(&c, 0, now.timestamp(), now).len(), 1);
+    }
+
+    #[test]
+    fn wired_interval_straddles_business_days() {
+        let c = cfg("straddle");
+        let d = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
+        for x in [at(d, 3, 58), at(d, 4, 3)] {
+            util::append_line(
+                &c.history_path("2026-11-20"),
+                &format!("{},{},80,1,online,10", util::rfc3339(x), util::unix(x)),
+            ).unwrap();
+        }
+        let days = SessionStore::load(&c).daily_until(&c, 2, at(d, 4, 3));
+        assert_eq!(days[0]["wired_s"], 120);
+        assert_eq!(days[1]["wired_s"], 180);
+        assert_eq!(days[1]["offline_s"], 180);
     }
 
     /// 有线时长要用 04:00 那个点当右端点：03:55 插着线、04:00 拔掉，这 5 分钟

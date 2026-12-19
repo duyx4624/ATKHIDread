@@ -191,12 +191,12 @@ fn cmd_once(args: &[String]) -> Result<()> {
     let ms = started.elapsed().as_millis();
     let raw = match reply {
         hid::Exchange::Valid(raw) => raw,
-        hid::Exchange::Invalid(raw) => bail!("帧校验失败：{}", atk::hex(&raw)),
+        hid::Exchange::Invalid(raw) => bail!("无效电量帧：{}", atk::hex(&raw)),
         hid::Exchange::NoReply => {
             bail!("设备没有给出有效回复（鼠标可能已休眠，动一下鼠标再试）")
         }
     };
-    let info = atk::parse(&raw).with_context(|| format!("帧校验失败：{}", atk::hex(&raw)))?;
+    let info = atk::parse(&raw).with_context(|| format!("无效电量帧：{}", atk::hex(&raw)))?;
 
     println!(
         "{} 电量 {}%（{}，{}）  {}ms",

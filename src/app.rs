@@ -19,6 +19,7 @@ use crate::history::{History, Point};
 use crate::session::{business_bounds, business_today, SessionStore};
 use crate::util;
 
+#[derive(Clone)]
 pub struct Snapshot {
     pub level: Option<u8>,
     pub wired: bool,
@@ -31,6 +32,7 @@ pub struct Snapshot {
     pub present: bool,
 }
 
+#[derive(Clone)]
 pub struct Link {
     pub online: bool,
     pub fails: u32,
@@ -38,6 +40,7 @@ pub struct Link {
     pub offline_since: Option<DateTime<Local>>,
 }
 
+#[derive(Clone)]
 struct Inner {
     snapshot: Snapshot,
     link: Link,
@@ -173,11 +176,17 @@ impl App {
 
     /// 一个节拍：读设备 → 更新状态 → 按需落盘。
     pub fn tick(&self) {
+        // 预热结束后只有节拍线程写状态。磁盘和 HID 操作期间，HTTP 仍可读上一拍。
+        let mut next = self.inner.lock().unwrap().clone();
+        self.update(&mut next);
+        *self.inner.lock().unwrap() = next;
+    }
+
+    fn update(&self, g: &mut Inner) {
         let now = Local::now();
 
         // 1. 系统挂起检测：PC 睡过一觉，不能用这段空档判定鼠标离线
         let resume_gap = {
-            let mut g = self.inner.lock().unwrap();
             // 每拍都补写积压的会话行：设备离线、会话早已收尾时也要补，
             // 否则一次写盘失败会让那一段永远躺在内存里，直到进程退出才彻底消失
             if let Err(e) = g.sessions.flush(&self.cfg) {
@@ -203,6 +212,7 @@ impl App {
             gap_out
         };
         if let Some(gap) = resume_gap {
+            *self.inner.lock().unwrap() = g.clone();
             self.event("host_resume", &format!("gap_s={gap}"));
         }
 
@@ -210,7 +220,6 @@ impl App {
         let result = self.read_once();
 
         // 3. 应用结果
-        let mut g = self.inner.lock().unwrap();
         let was_online = g.link.online;
 
         match result {
@@ -218,9 +227,12 @@ impl App {
                 let info = match atk::parse(&raw) {
                     Some(v) => v,
                     None => {
-                        g.snapshot.error = Some(format!("帧校验失败：{}", atk::hex(&raw)));
-                        drop(g);
-                        self.mark_failure(now);
+                        let msg = format!("无效电量帧：{}", atk::hex(&raw));
+                        if g.snapshot.error.as_ref() != Some(&msg) {
+                            eprintln!("{msg}");
+                        }
+                        g.snapshot.error = Some(msg);
+                        self.mark_failure(g, now);
                         return;
                     }
                 };
@@ -282,20 +294,17 @@ impl App {
                 g.snapshot.error = Some(
                     "设备没有给出有效回复（鼠标可能已休眠，动一下鼠标再试）".to_string(),
                 );
-                drop(g);
-                self.mark_failure(now);
+                self.mark_failure(g, now);
             }
             TickResult::NoDevice(msg) => {
                 g.snapshot.present = false;
                 g.snapshot.error = Some(msg.clone());
-                drop(g);
-                self.mark_failure(now);
+                self.mark_failure(g, now);
             }
             TickResult::ReadError(msg) => {
                 g.snapshot.present = true;
                 g.snapshot.error = Some(msg.clone());
-                drop(g);
-                self.mark_failure(now);
+                self.mark_failure(g, now);
             }
         }
     }
@@ -348,8 +357,7 @@ impl App {
         chrono::Duration::milliseconds((gap as i64) * 500)
     }
 
-    fn mark_failure(&self, now: DateTime<Local>) {
-        let mut g = self.inner.lock().unwrap();
+    fn mark_failure(&self, g: &mut Inner, now: DateTime<Local>) {
         if g.link.fails == 0 {
             // 第一次失败：把刚刚等过去的那段时间记下来，它才是真实的边界间隔
             self.fail_gap_s
@@ -724,7 +732,7 @@ impl App {
             match points.last() {
                 Some(last) => {
                     let last_at = last.at;
-                    points.extend(ring.into_iter().filter(|p| p.at > last_at));
+                    points.extend(ring.into_iter().filter(|p| p.at.timestamp() > last_at.timestamp()));
                 }
                 None => points = ring,
             }
@@ -812,6 +820,26 @@ fn open_target(cfg: &Config) -> Result<Opened> {
 #[cfg(test)]
 mod tests {
     use super::jitter;
+
+    #[test]
+    fn history_merges_disk_and_ring_at_second_precision() {
+        use super::*;
+        let mut cfg = Config::default();
+        cfg.data_dir = std::env::temp_dir().join(format!("hidread-ring-{}", std::process::id()));
+        let app = App::new_readonly(cfg).unwrap();
+        let point = Point {
+            at: DateTime::from_timestamp(Local::now().timestamp() - 5, 123_000_000)
+                .unwrap()
+                .with_timezone(&Local),
+            level: Some(80),
+            wired: false,
+            online: true,
+            read_ms: 10,
+        };
+        app.inner.lock().unwrap().history.record(&app.cfg, point, true).unwrap();
+        assert_eq!(app.history_json(24, 100)["count"], 1);
+        std::fs::remove_dir_all(&app.cfg.data_dir).unwrap();
+    }
 
     #[test]
     fn jitter_stays_in_range() {

@@ -28,7 +28,7 @@ const WIRED_INDEX: usize = 7;
 /// 一次成功解析的结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Battery {
-    /// 电量百分比，已 clamp 到 0..=100。
+    /// 电量百分比，只接受 0..=100。
     pub level: u8,
     /// 是否处于有线模式（插着 USB 线）。
     pub wired: bool,
@@ -63,11 +63,11 @@ pub fn is_valid(reply: &[u8]) -> bool {
 
 /// 解析应答帧；校验失败返回 `None`。
 pub fn parse(reply: &[u8]) -> Option<Battery> {
-    if !is_valid(reply) {
+    if !is_valid(reply) || reply[LEVEL_INDEX] > 100 {
         return None;
     }
     Some(Battery {
-        level: reply[LEVEL_INDEX].min(100),
+        level: reply[LEVEL_INDEX],
         wired: reply[WIRED_INDEX] != 0,
     })
 }
@@ -165,15 +165,15 @@ mod tests {
     }
 
     #[test]
-    fn clamps_out_of_range_level() {
+    fn rejects_out_of_range_level() {
         let mut b = bytes(WIRELESS_15);
         b[6] = 0xFF;
-        // 重算校验，让帧本身合法，只验证 clamp 行为
+        // 重算校验，让帧本身合法，只验证电量范围
         b[16] = 0;
         let sum: u16 = b[..16].iter().map(|x| *x as u16).sum();
         b[16] = ((CHECKSUM_BASE.wrapping_sub(sum & 0xFF)) & 0xFF) as u8;
         assert!(is_valid(&b));
-        assert_eq!(parse(&b).unwrap().level, 100);
+        assert!(parse(&b).is_none());
     }
 
     #[test]

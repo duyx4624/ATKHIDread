@@ -18,6 +18,7 @@ pub struct Point {
     pub read_ms: u32,
 }
 
+#[derive(Clone)]
 pub struct History {
     ring: VecDeque<Point>,
     last_level: Option<u8>,
