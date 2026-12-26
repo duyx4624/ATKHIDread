@@ -1,4 +1,4 @@
-hidread 0.3.0
+hidread 0.3.1
 Windows 托盘鼠标电量记录工具（ATK 方案 2.4G 鼠标）
 
 一、启动与设置

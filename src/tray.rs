@@ -132,7 +132,7 @@ fn color(level: u8, wired: bool) -> [u8; 4] {
     }
 }
 
-// 按 16px 托盘网格绘制，放大两倍供高 DPI 使用。100 单独使用窄字形。
+// 按 16px 网格绘制鼠标，双倍分辨率保留圆角和半像素描边。
 fn number_pixels(level: u8, wired: bool) -> Vec<u8> {
     const DIGITS: [[u8; 7]; 10] = [
         [14, 17, 17, 17, 17, 17, 14],
@@ -147,32 +147,57 @@ fn number_pixels(level: u8, wired: bool) -> Vec<u8> {
         [14, 17, 17, 15, 1, 1, 14],
     ];
     let mut rgba = vec![0; 32 * 32 * 4];
-    let text = level.min(100).to_string();
-    let (start, width, gap) = match text.len() {
-        1 => (9, 14, 0),
-        2 => (2, 12, 4),
-        _ => (1, 9, 1),
+    let ink = [12, 22, 35, 255];
+    let fill = color(level, wired);
+    let mut put = |x: usize, y: usize, c: [u8; 4]| {
+        let offset = (y * 32 + x) * 4;
+        rgba[offset..offset + 4].copy_from_slice(&c);
     };
-    // 先画深色描边，保证浅色任务栏上的对比度。
-    for radius in [1usize, 0] {
-        let ink = if radius == 1 { [18, 29, 43, 255] } else { color(level, wired) };
-        for (i, digit) in text.bytes().enumerate() {
-            let rows = DIGITS[(digit - b'0') as usize];
-            for y in 4..28 {
-                let row = rows[((y - 4) * 7 + 3) / 24];
-                for dx in 0..width {
-                    if row & (16 >> ((dx * 5 + 2) / width)) == 0 {
-                        continue;
-                    }
-                    let x = start + i * (width + gap) + dx;
-                    for py in y - radius..=y + radius {
-                        for px in x - radius..=x + radius {
-                            let offset = (py * 32 + px) * 4;
-                            rgba[offset..offset + 4].copy_from_slice(&ink);
-                        }
+    // 每行左右留白。上部为左右键和滚轮，下部留给电量。
+    let inset = [10, 8, 6, 5, 4, 3, 3, 2, 2, 1, 1, 1, 1, 1, 1, 1,
+                 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 3, 5, 8, 11];
+    for (y, &left) in inset.iter().enumerate() {
+        for x in left..32 - left {
+            let edge = y == 0 || y == 31 || x == left || x == 31 - left
+                || x < inset[y - 1] || x >= 32 - inset[y - 1]
+                || x < inset[y + 1] || x >= 32 - inset[y + 1];
+            let seam = y == 10 || y == 11 || (y < 10 && (15..17).contains(&x));
+            let wheel = (12..20).contains(&x) && (1..10).contains(&y);
+            let center = (15..17).contains(&x) && (3..8).contains(&y);
+            let pixel = if center {
+                [255; 4]
+            } else if edge || seam || wheel {
+                ink
+            } else {
+                fill
+            };
+            put(x, y, pixel);
+        }
+    }
+
+    let mut draw = |start: usize, width: usize, rows: [u8; 7]| {
+        for (y, row) in rows.into_iter().enumerate() {
+            for dx in 0..width {
+                if row & (1 << (width - dx - 1)) != 0 {
+                    for dy in 0..2 {
+                        put(start + dx * 2, 14 + y * 2 + dy, ink);
+                        put(start + dx * 2 + 1, 14 + y * 2 + dy, ink);
                     }
                 }
             }
+        }
+    };
+    match level as usize {
+        n @ 0..=9 => draw(11, 5, DIGITS[n]),
+        n @ 10..=99 => {
+            draw(4, 5, DIGITS[n / 10]);
+            draw(18, 5, DIGITS[n % 10]);
+        }
+        _ => {
+            let zero = [6, 9, 9, 9, 9, 9, 6];
+            draw(4, 2, [1, 3, 1, 1, 1, 1, 1]);
+            draw(10, 4, zero);
+            draw(20, 4, zero);
         }
     }
     rgba
