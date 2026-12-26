@@ -9,10 +9,21 @@ use tray_icon::{Icon, TrayIconBuilder};
 use windows::core::PCWSTR;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, TranslateMessage, MSG, SW_SHOWNORMAL,
+    DispatchMessageW, GetMessageW, PostThreadMessageW, TranslateMessage, MSG, SW_SHOWNORMAL, WM_APP,
 };
 
-pub fn run(url: String, notify: bool) -> Result<()> {
+const REFRESH: u32 = WM_APP + 1;
+const OFFLINE: &str = "hidread — 鼠标离线或尚未获取电量";
+
+// 采样线程只通知，图标始终由消息循环所在的主线程更新。
+pub fn refresh(thread: u32) {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    unsafe {
+        let _ = PostThreadMessageW(thread, REFRESH, WPARAM(0), LPARAM(0));
+    }
+}
+
+pub fn run(url: String, notify: bool, app: &crate::app::App) -> Result<()> {
     let menu = Menu::new();
     let open = MenuItem::new("打开设置页", true, None);
     let sep = PredefinedMenuItem::separator();
@@ -25,13 +36,28 @@ pub fn run(url: String, notify: bool) -> Result<()> {
     let restart_id = restart.id().clone();
     let quit_id = quit.id().clone();
 
-    let _tray = TrayIconBuilder::new()
+    let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false) // 左键留给双击打开页面，右键仍出菜单
-        .with_tooltip("hidread — ATK 鼠标电量")
+        .with_tooltip(OFFLINE)
         .with_icon(battery_icon()?)
         .build()
         .context("创建托盘图标失败（explorer 未运行？）")?;
+
+    let mut displayed = Some(None);
+    let mut update = || {
+        let current = app.tray_battery();
+        if displayed != Some(current) {
+            displayed = match show_battery(&tray, current) {
+                Ok(()) => Some(current),
+                Err(e) => {
+                    eprintln!("更新托盘失败：{e:#}");
+                    None
+                }
+            };
+        }
+    };
+    update();
 
     // 双击图标直接打开设置页
     let url_open = url.clone();
@@ -72,11 +98,84 @@ pub fn run(url: String, notify: bool) -> Result<()> {
     unsafe {
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if msg.hwnd.0.is_null() && msg.message == REFRESH {
+                update();
+                continue;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
     }
     Ok(())
+}
+
+fn show_battery(tray: &tray_icon::TrayIcon, state: Option<(u8, bool)>) -> Result<()> {
+    let (icon, tip) = match state {
+        Some((level, wired)) => {
+            let mode = if wired { "有线（读数可能偏高）" } else { "无线放电" };
+            let icon = Icon::from_rgba(number_pixels(level, wired), 32, 32)?;
+            (icon, format!("hidread — 鼠标电量 {level}% · {mode}"))
+        }
+        None => (battery_icon()?, OFFLINE.to_owned()),
+    };
+    tray.set_icon(Some(icon))?;
+    tray.set_tooltip(Some(tip))?;
+    Ok(())
+}
+
+fn color(level: u8, wired: bool) -> [u8; 4] {
+    match (wired, level) {
+        (true, _) => [85, 180, 255, 255],
+        (_, 0..=20) => [255, 91, 91, 255],
+        (_, 21..=40) => [255, 210, 55, 255],
+        _ => [70, 224, 140, 255],
+    }
+}
+
+// 按 16px 托盘网格绘制，放大两倍供高 DPI 使用。100 单独使用窄字形。
+fn number_pixels(level: u8, wired: bool) -> Vec<u8> {
+    const DIGITS: [[u8; 7]; 10] = [
+        [14, 17, 17, 17, 17, 17, 14],
+        [4, 12, 20, 4, 4, 4, 31],
+        [14, 17, 1, 2, 4, 8, 31],
+        [30, 1, 1, 14, 1, 1, 30],
+        [2, 6, 10, 18, 31, 2, 2],
+        [31, 16, 16, 30, 1, 1, 30],
+        [14, 16, 16, 30, 17, 17, 14],
+        [31, 1, 2, 4, 8, 8, 8],
+        [14, 17, 17, 14, 17, 17, 14],
+        [14, 17, 17, 15, 1, 1, 14],
+    ];
+    let mut rgba = vec![0; 32 * 32 * 4];
+    let text = level.min(100).to_string();
+    let (start, width, gap) = match text.len() {
+        1 => (9, 14, 0),
+        2 => (2, 12, 4),
+        _ => (1, 9, 1),
+    };
+    // 先画深色描边，保证浅色任务栏上的对比度。
+    for radius in [1usize, 0] {
+        let ink = if radius == 1 { [18, 29, 43, 255] } else { color(level, wired) };
+        for (i, digit) in text.bytes().enumerate() {
+            let rows = DIGITS[(digit - b'0') as usize];
+            for y in 4..28 {
+                let row = rows[((y - 4) * 7 + 3) / 24];
+                for dx in 0..width {
+                    if row & (16 >> ((dx * 5 + 2) / width)) == 0 {
+                        continue;
+                    }
+                    let x = start + i * (width + gap) + dx;
+                    for py in y - radius..=y + radius {
+                        for px in x - radius..=x + radius {
+                            let offset = (py * 32 + px) * 4;
+                            rgba[offset..offset + 4].copy_from_slice(&ink);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    rgba
 }
 
 /// 用默认浏览器打开本地状态页。
@@ -135,4 +234,34 @@ fn battery_icon() -> Result<Icon> {
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_percentage_has_a_distinct_transparent_icon() {
+        let mut icons = std::collections::HashSet::new();
+        for level in 0..=100 {
+            let pixels = number_pixels(level, true);
+            assert_eq!(pixels.len(), 32 * 32 * 4);
+            assert_eq!(pixels[3], 0);
+            assert!(pixels.chunks_exact(4).any(|p| p == color(level, true)));
+            assert!(icons.insert(pixels));
+        }
+    }
+
+    #[test]
+    fn wired_color_overrides_wireless_thresholds() {
+        assert_eq!(color(0, false), color(20, false));
+        assert_ne!(color(20, false), color(21, false));
+        assert_eq!(color(21, false), color(40, false));
+        assert_ne!(color(40, false), color(41, false));
+        assert_eq!(color(41, false), color(100, false));
+        for level in 0..=100 {
+            assert_eq!(color(level, true), color(0, true));
+            assert_ne!(color(level, true), color(level, false));
+        }
+    }
 }

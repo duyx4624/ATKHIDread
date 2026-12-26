@@ -473,6 +473,11 @@ impl App {
         }
     }
 
+    pub fn tray_battery(&self) -> Option<(u8, bool)> {
+        let g = self.inner.lock().unwrap();
+        g.snapshot.level.filter(|_| g.link.online).map(|level| (level, g.snapshot.wired))
+    }
+
     pub fn battery_json(&self) -> (u16, Value) {
         let now = Local::now();
         let g = self.inner.lock().unwrap();
