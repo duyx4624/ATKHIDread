@@ -14,11 +14,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const REFRESH: u32 = WM_APP + 1;
+static TRAY_THREAD: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
 const OFFLINE: &str = "hidread — 鼠标离线或尚未获取电量";
 
 // 采样线程只通知，图标始终由消息循环所在的主线程更新。
-pub fn refresh(thread: u32) {
+pub fn refresh() {
     use windows::Win32::Foundation::{LPARAM, WPARAM};
+    let Some(&thread) = TRAY_THREAD.get() else { return };
     unsafe {
         let _ = PostThreadMessageW(thread, REFRESH, WPARAM(0), LPARAM(0));
     }
@@ -47,6 +49,8 @@ pub fn run(url: String, notify: bool, app: &crate::app::App) -> Result<()> {
         .build()
         .context("创建托盘图标失败（explorer 未运行？）")?;
 
+    // 托盘创建成功后才允许投递，纯后台模式没有消息循环。
+    TRAY_THREAD.get_or_init(|| unsafe { windows::Win32::System::Threading::GetCurrentThreadId() });
     let mut displayed = Some((None, dark));
     let mut update = || {
         let current = (app.tray_battery(), dark_taskbar());

@@ -109,9 +109,6 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     app.warmup();
 
     let ticker = Arc::clone(&app);
-    let tray_thread = cfg.tray.then(|| unsafe {
-        windows::Win32::System::Threading::GetCurrentThreadId()
-    });
     // 节拍是动态的：读取失败后进入"快速探测"，确认离线或恢复后回到常规节拍
     std::thread::Builder::new()
         .name("hidread-tick".into())
@@ -138,9 +135,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
                 }
                 std::thread::sleep(Duration::from_secs(ticker.next_interval_s()));
                 ticker.tick();
-                if let Some(id) = tray_thread {
-                    tray::refresh(id);
-                }
+                tray::refresh();
             }
         })?;
 

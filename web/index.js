@@ -775,6 +775,7 @@ function closeModal(){
   $('modal').classList.remove('show');
   stopExplorer();
   if(weekAbort){weekAbort.abort();weekAbort=null;}
+  $('modal-body').replaceChildren();
 }
 $('modal-close').addEventListener('click',closeModal);
 $('modal').addEventListener('click',e=>{if(e.target.id==='modal')closeModal();});
