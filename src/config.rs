@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use serde::Deserialize;
 use serde_json::Value;
 
 pub const DEFAULT_VID: u16 = 0x373B;
@@ -33,6 +34,13 @@ fn clamp_to(n: u64, (lo, hi): (u64, u64)) -> u64 {
     n.clamp(lo, hi)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TrayStyle {
+    Outline,
+    Flat,
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub bind: String,
@@ -59,6 +67,7 @@ pub struct Config {
     pub log_file: Option<PathBuf>,
     /// 是否显示托盘图标（`--no-tray` 关闭，用于无桌面环境）
     pub tray: bool,
+    pub tray_style: TrayStyle,
 }
 
 impl Default for Config {
@@ -83,6 +92,7 @@ impl Default for Config {
             data_dir: PathBuf::from("data"),
             log_file: None,
             tray: true,
+            tray_style: TrayStyle::Flat,
         }
     }
 }
@@ -204,6 +214,9 @@ impl Config {
         }
         if let Some(b) = v.get("tray").and_then(Value::as_bool) {
             self.tray = b;
+        }
+        if let Some(style) = v.get("tray_style").and_then(|v| TrayStyle::deserialize(v).ok()) {
+            self.tray_style = style;
         }
     }
 
@@ -375,6 +388,11 @@ impl Config {
                 anyhow::bail!("log_file 必须是字符串或 null");
             }
         }
+        if let Some(style) = obj.get("tray_style") {
+            if TrayStyle::deserialize(style).is_err() {
+                anyhow::bail!("托盘图标样式必须是 outline 或 flat");
+            }
+        }
         for key in ["tray", "autostart"] {
             if let Some(x) = obj.get(key) {
                 if !x.is_boolean() {
@@ -471,6 +489,7 @@ impl Config {
             // 必须回写：否则从设置页保存一次，手写的 log_file 就被静默删掉
             "log_file": self.log_file.as_ref().map(|p| p.display().to_string()),
             "tray": self.tray,
+            "tray_style": self.tray_style,
         })
     }
 
@@ -682,6 +701,24 @@ hidread —— ATK 2.4G 鼠标电量桥接服务
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_styles_round_trip_and_reject_unknown_values() {
+        let mut c = Config::default();
+        assert_eq!(c.to_json()["tray_style"], "flat");
+        for name in ["outline", "flat"] {
+            let v = serde_json::json!({"tray_style": name});
+            Config::check_raw(&v).unwrap();
+            c.apply_json(&v);
+            assert_eq!(c.to_json()["tray_style"], name);
+        }
+        for bad in [serde_json::json!("classic"), Value::Null, Value::Bool(true)] {
+            let v = serde_json::json!({"tray_style": bad});
+            assert!(Config::check_raw(&v).is_err());
+            c.apply_json(&v);
+            assert_eq!(c.tray_style, TrayStyle::Flat);
+        }
+    }
 
     #[test]
     fn socket_addr_wraps_ipv6() {

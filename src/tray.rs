@@ -3,6 +3,7 @@
 //! Windows 上 `tray-icon` 依赖窗口消息循环，所以托盘必须建在主线程，
 //! HTTP 服务与节拍线程各自跑在后台线程。
 
+use crate::config::TrayStyle;
 use anyhow::{Context, Result};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIconBuilder};
@@ -36,19 +37,21 @@ pub fn run(url: String, notify: bool, app: &crate::app::App) -> Result<()> {
     let restart_id = restart.id().clone();
     let quit_id = quit.id().clone();
 
+    let style = app.cfg.tray_style;
+    let dark = dark_taskbar();
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false) // 左键留给双击打开页面，右键仍出菜单
         .with_tooltip(OFFLINE)
-        .with_icon(battery_icon()?)
+        .with_icon(tray_icon(style, dark, None)?)
         .build()
         .context("创建托盘图标失败（explorer 未运行？）")?;
 
-    let mut displayed = Some(None);
+    let mut displayed = Some((None, dark));
     let mut update = || {
-        let current = app.tray_battery();
+        let current = (app.tray_battery(), dark_taskbar());
         if displayed != Some(current) {
-            displayed = match show_battery(&tray, current) {
+            displayed = match show_battery(&tray, style, current.1, current.0) {
                 Ok(()) => Some(current),
                 Err(e) => {
                     eprintln!("更新托盘失败：{e:#}");
@@ -109,95 +112,104 @@ pub fn run(url: String, notify: bool, app: &crate::app::App) -> Result<()> {
     Ok(())
 }
 
-fn show_battery(tray: &tray_icon::TrayIcon, state: Option<(u8, bool)>) -> Result<()> {
-    let (icon, tip) = match state {
+fn show_battery(
+    tray: &tray_icon::TrayIcon,
+    style: TrayStyle,
+    dark: bool,
+    state: Option<(u8, bool)>,
+) -> Result<()> {
+    let icon = tray_icon(style, dark, state)?;
+    let tip = match state {
         Some((level, wired)) => {
             let mode = if wired { "有线（读数可能偏高）" } else { "无线放电" };
-            let icon = Icon::from_rgba(number_pixels(level, wired), 32, 32)?;
-            (icon, format!("hidread — 鼠标电量 {level}% · {mode}"))
+            format!("hidread — 鼠标电量 {level}% · {mode}")
         }
-        None => (battery_icon()?, OFFLINE.to_owned()),
+        None => OFFLINE.to_owned(),
     };
     tray.set_icon(Some(icon))?;
     tray.set_tooltip(Some(tip))?;
     Ok(())
 }
 
-fn color(level: u8, wired: bool) -> [u8; 4] {
-    match (wired, level) {
-        (true, _) => [85, 180, 255, 255],
-        (_, 0..=20) => [255, 91, 91, 255],
-        (_, 21..=40) => [255, 210, 55, 255],
-        _ => [70, 224, 140, 255],
+fn dark_taskbar() -> bool {
+    use windows::core::w;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let mut light = 0u32;
+    let mut size = 4;
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("SystemUsesLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut light as *mut u32).cast()),
+            Some(&mut size),
+        ).is_err() || light == 0
     }
 }
 
-// 按 16px 网格绘制鼠标，双倍分辨率保留圆角和半像素描边。
-fn number_pixels(level: u8, wired: bool) -> Vec<u8> {
-    const DIGITS: [[u8; 7]; 10] = [
-        [14, 17, 17, 17, 17, 17, 14],
-        [4, 12, 20, 4, 4, 4, 31],
-        [14, 17, 1, 2, 4, 8, 31],
-        [30, 1, 1, 14, 1, 1, 30],
-        [2, 6, 10, 18, 31, 2, 2],
-        [31, 16, 16, 30, 1, 1, 30],
-        [14, 16, 16, 30, 17, 17, 14],
-        [31, 1, 2, 4, 8, 8, 8],
-        [14, 17, 17, 14, 17, 17, 14],
-        [14, 17, 17, 15, 1, 1, 14],
-    ];
-    let mut rgba = vec![0; 32 * 32 * 4];
-    let ink = [12, 22, 35, 255];
-    let fill = color(level, wired);
-    let mut put = |x: usize, y: usize, c: [u8; 4]| {
-        let offset = (y * 32 + x) * 4;
-        rgba[offset..offset + 4].copy_from_slice(&c);
-    };
-    // 每行左右留白。上部为左右键和滚轮，下部留给电量。
-    let inset = [10, 8, 6, 5, 4, 3, 3, 2, 2, 1, 1, 1, 1, 1, 1, 1,
-                 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 3, 5, 8, 11];
-    for (y, &left) in inset.iter().enumerate() {
-        for x in left..32 - left {
-            let edge = y == 0 || y == 31 || x == left || x == 31 - left
-                || x < inset[y - 1] || x >= 32 - inset[y - 1]
-                || x < inset[y + 1] || x >= 32 - inset[y + 1];
-            let seam = y == 10 || y == 11 || (y < 10 && (15..17).contains(&x));
-            let wheel = (12..20).contains(&x) && (1..10).contains(&y);
-            let center = (15..17).contains(&x) && (3..8).contains(&y);
-            let pixel = if center {
-                [255; 4]
-            } else if edge || seam || wheel {
-                ink
-            } else {
-                fill
-            };
-            put(x, y, pixel);
-        }
-    }
+fn tray_icon(style: TrayStyle, dark: bool, state: Option<(u8, bool)>) -> Result<Icon> {
+    Icon::from_rgba(pixels(style, dark, state), 32, 32).context("托盘图标数据无效")
+}
 
-    let mut draw = |start: usize, width: usize, rows: [u8; 7]| {
-        for (y, row) in rows.into_iter().enumerate() {
-            for dx in 0..width {
-                if row & (1 << (width - dx - 1)) != 0 {
-                    for dy in 0..2 {
-                        put(start + dx * 2, 14 + y * 2 + dy, ink);
-                        put(start + dx * 2 + 1, 14 + y * 2 + dy, ink);
-                    }
-                }
+// tools/build-tray-masks.ps1 生成的 32×32 单通道透明度图层。
+fn pixels(style: TrayStyle, dark: bool, state: Option<(u8, bool)>) -> Vec<u8> {
+    const MASKS: &[u8; 17 * 1024] = include_bytes!("tray-masks.bin");
+    let flat = style == TrayStyle::Flat;
+    let line = if dark { 0xe2e8f0 } else { 0x354256 };
+    let ink = if flat { 0x162a38 } else { line };
+    let mut rgba = vec![0u8; 4096];
+    // 数字和滚轮完全落在实心底色或透明区，水平偏移只移动居中的数字。
+    let mut paint = |layer: usize, shift: isize, rgb: u32| {
+        let mask = &MASKS[layer * 1024..][..1024];
+        for (i, &alpha) in mask.iter().enumerate() {
+            if alpha == 0 {
+                continue;
             }
+            let at = (i as isize + shift) as usize * 4;
+            let px = &mut rgba[at..at + 4];
+            let a = alpha as u32;
+            let bg = px[3] as u32 * (255 - a) / 255;
+            for (dst, src) in px[..3].iter_mut().zip(&rgb.to_be_bytes()[1..]) {
+                *dst = ((a * *src as u32 + bg * *dst as u32) / (a + bg)) as u8;
+            }
+            px[3] = (a + bg) as u8;
         }
     };
-    match level as usize {
-        n @ 0..=9 => draw(11, 5, DIGITS[n]),
-        n @ 10..=99 => {
-            draw(4, 5, DIGITS[n / 10]);
-            draw(18, 5, DIGITS[n % 10]);
+    if let Some((level, wired)) = state {
+        let palette = match (flat, dark) {
+            (true, _) => [0xff9999, 0xf4cb83, 0x84dbbc, 0x94c7fc],
+            (false, true) => [0xff8585, 0xffd16e, 0x68e7b2, 0x8bc8ff],
+            (false, false) => [0xd53649, 0xa46100, 0x00855d, 0x146bc5],
+        };
+        let tone = palette[match (wired, level) {
+            (true, _) => 3,
+            (_, 0..=20) => 0,
+            (_, 21..=40) => 1,
+            _ => 2,
+        }];
+        paint(flat as usize, 0, if flat { tone } else { line });
+        paint(2, 0, ink);
+        let digit = if flat { ink } else { tone };
+        match level as usize {
+            n @ 0..=9 => paint(6 + n, 0, digit),
+            n @ 10..=99 => {
+                paint(6 + n / 10, -6, digit);
+                paint(6 + n % 10, 6, digit);
+            }
+            _ => paint(16, 0, digit),
         }
-        _ => {
-            let zero = [6, 9, 9, 9, 9, 9, 6];
-            draw(4, 2, [1, 3, 1, 1, 1, 1, 1]);
-            draw(10, 4, zero);
-            draw(20, 4, zero);
+    } else {
+        let grey = if dark { 0xb5bfce } else { 0x657488 };
+        paint(if flat { 4 } else { 3 }, 0, grey);
+        if flat {
+            // 镂空斜线透出任务栏背景。
+            for (px, &slash) in rgba.chunks_exact_mut(4).zip(&MASKS[5 * 1024..6 * 1024]) {
+                px[3] = (px[3] as u16 * (255 - slash as u16) / 255) as u8;
+            }
+        } else {
+            paint(5, 0, grey);
         }
     }
     rgba
@@ -221,42 +233,6 @@ fn open_url(url: &str) {
     }
 }
 
-/// 画一个 32×32 的电池图标（无外部资源文件）。
-fn battery_icon() -> Result<Icon> {
-    const S: usize = 32;
-    let mut rgba = vec![0u8; S * S * 4];
-
-    let mut put = |x: usize, y: usize, c: [u8; 4]| {
-        let i = (y * S + x) * 4;
-        rgba[i..i + 4].copy_from_slice(&c);
-    };
-
-    let ink = [24u8, 68, 124, 255];
-    let bar = [55u8, 138, 221, 255];
-
-    // 外壳（2px 边）
-    for y in 8..24 {
-        for x in 3..25 {
-            let edge = y <= 9 || y >= 22 || x <= 4 || x >= 23;
-            put(x, y, if edge { ink } else { [255, 255, 255, 255] });
-        }
-    }
-    // 正极
-    for y in 13..19 {
-        for x in 25..28 {
-            put(x, y, ink);
-        }
-    }
-    // 电量条（约 75%）
-    for y in 11..21 {
-        for x in 7..20 {
-            put(x, y, bar);
-        }
-    }
-
-    Icon::from_rgba(rgba, S as u32, S as u32).context("图标数据无效")
-}
-
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -266,27 +242,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_percentage_has_a_distinct_transparent_icon() {
-        let mut icons = std::collections::HashSet::new();
-        for level in 0..=100 {
-            let pixels = number_pixels(level, true);
-            assert_eq!(pixels.len(), 32 * 32 * 4);
-            assert_eq!(pixels[3], 0);
-            assert!(pixels.chunks_exact(4).any(|p| p == color(level, true)));
-            assert!(icons.insert(pixels));
+    fn both_styles_cover_all_readings_and_offline() {
+        for dark in [true, false] {
+            let a = TrayStyle::Outline;
+            let b = TrayStyle::Flat;
+            assert_ne!(pixels(a, dark, None), pixels(b, dark, None));
+            for style in [a, b] {
+                let mut icons = std::collections::HashSet::new();
+                icons.insert(pixels(style, dark, None));
+                for wired in [false, true] {
+                    for level in 0..=100 {
+                        let data = pixels(style, dark, Some((level, wired)));
+                        assert_eq!(data.len(), 4096);
+                        assert_eq!(data[3], 0);
+                        assert!(icons.insert(data));
+                    }
+                }
+            }
         }
     }
 
     #[test]
-    fn wired_color_overrides_wireless_thresholds() {
-        assert_eq!(color(0, false), color(20, false));
-        assert_ne!(color(20, false), color(21, false));
-        assert_eq!(color(21, false), color(40, false));
-        assert_ne!(color(40, false), color(41, false));
-        assert_eq!(color(41, false), color(100, false));
-        for level in 0..=100 {
-            assert_eq!(color(level, true), color(0, true));
-            assert_ne!(color(level, true), color(level, false));
-        }
+    fn flat_body_tracks_thresholds_and_wired_override() {
+        let body = |level, wired| {
+            let data = pixels(TrayStyle::Flat, true, Some((level, wired)));
+            data[4 * (32 * 9 + 9)..][..4].to_vec()
+        };
+        assert_eq!(body(0, false), body(20, false));
+        assert_ne!(body(20, false), body(21, false));
+        assert_eq!(body(21, false), body(40, false));
+        assert_ne!(body(40, false), body(41, false));
+        assert_eq!(body(41, false), body(100, false));
+        assert_eq!(body(0, true), body(100, true));
+        assert_ne!(body(0, true), body(0, false));
     }
 }

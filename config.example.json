@@ -18,6 +18,7 @@
   "retries": 3,
   "data_dir": "data",
   "tray": true,
+  "tray_style": "flat",
   "sleep_s": 60,
   "data_max_mb": 200
 }
