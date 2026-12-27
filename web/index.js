@@ -1,5 +1,5 @@
 function fieldLabel(el){
-  const lab=el.closest('label'),node=lab&&lab.firstChild;
+  const lab=el.labels?.[0],node=lab&&lab.firstChild;
   const t=node&&node.nodeValue?node.nodeValue.trim():'';
   return t||el.dataset.key;
 }
@@ -100,7 +100,7 @@ async function loadStatus(){
     const lv=b.battery&&b.battery.level;
     $('level').textContent=lv==null?'--':lv;
     $('bar').style.width=(lv||0)+'%';
-    $('bar').style.background=lv==null?'#c9d3de':(lv<30?'#a32d2d':lv<60?'#ba7517':'#185fa5');
+    $('bar').style.background=lv==null?'var(--line)':(lv<30?'var(--bad)':lv<60?'var(--orange)':'var(--accent)');
     const st=b.battery&&b.battery.status;
     $('bstate').textContent=st==='wired'?'有线（读数虚高）':st==='discharging'?'无线放电':'未知';
     $('mode').textContent=b.device&&b.device.mode==='wired'?'有线':b.device&&b.device.mode==='wireless'?'2.4G 无线':'--';
@@ -240,7 +240,7 @@ function drawCurve(cv,points,axes,windowData){
   ctx.clearRect(0,0,W,H);
   const padL=axes?42:4,padB=axes?26:4,padT=axes?14:6,padR=axes?14:8;
   const pts=points.filter(p=>p.level!==null);
-  if(!pts.length){ctx.fillStyle='#8b98a5';ctx.font='12px system-ui';ctx.textAlign='left';ctx.fillText('暂无数据',padL+4,H/2);return;}
+  if(!pts.length){ctx.fillStyle=appearance.colors.sub;ctx.font='12px system-ui';ctx.textAlign='left';ctx.fillText('暂无数据',padL+4,H/2);return;}
   const t0=windowData?.from_s ?? points[0].t;
   const t1=windowData?.until_s ?? (points[points.length-1].t||t0+1);
   const x=t=>padL+(t-t0)/((t1-t0)||1)*(W-padL-padR);
@@ -276,8 +276,8 @@ function drawCurve(cv,points,axes,windowData){
   }
 
   if(axes){
-    ctx.strokeStyle='#eef2f5';ctx.lineWidth=1;ctx.font='10px system-ui';ctx.textAlign='right';
-    for(let v=0;v<=100;v+=25){ctx.beginPath();ctx.moveTo(padL,y(v));ctx.lineTo(W-padR,y(v));ctx.stroke();ctx.fillStyle='#8b98a5';ctx.fillText(v+'%',padL-6,y(v)+3);}
+    ctx.strokeStyle=appearance.colors.line;ctx.lineWidth=1;ctx.font='10px system-ui';ctx.textAlign='right';
+    for(let v=0;v<=100;v+=25){ctx.beginPath();ctx.moveTo(padL,y(v));ctx.lineTo(W-padR,y(v));ctx.stroke();ctx.fillStyle=appearance.colors.sub;ctx.fillText(v+'%',padL-6,y(v)+3);}
     const span=(t1-t0)/3600;
     let stepH=6, dateLabel=false;
     if(span>48){ stepH=Math.max(24,Math.ceil(span/Math.max(2,Math.floor((W-64)/75))/24)*24); dateLabel=true; }
@@ -294,8 +294,8 @@ function drawCurve(cv,points,axes,windowData){
     }
     for(let t=startT;t<=t1;t+=stepH*3600){
       const dd=new Date(t*1000);
-      ctx.strokeStyle='#f3f6f9';ctx.beginPath();ctx.moveTo(x(t),padT);ctx.lineTo(x(t),H-padB);ctx.stroke();
-      ctx.fillStyle='#8b98a5';
+      ctx.strokeStyle=appearance.colors.faint;ctx.beginPath();ctx.moveTo(x(t),padT);ctx.lineTo(x(t),H-padB);ctx.stroke();
+      ctx.fillStyle=appearance.colors.sub;
       const lbl=dateLabel
         ?String(dd.getMonth()+1).padStart(2,'0')+'-'+String(dd.getDate()).padStart(2,'0')
         :hhmm(t);
@@ -305,7 +305,7 @@ function drawCurve(cv,points,axes,windowData){
     // 每天 0 点的分隔线：让跨天的曲线一眼能切开
     if(span>24 && span<=24*31){
       ctx.save();
-      ctx.strokeStyle='#c2d1e2';
+      ctx.strokeStyle=appearance.colors.line;
       ctx.lineWidth=1;
       ctx.setLineDash([4,4]);
       const d=new Date(t0*1000);
@@ -326,8 +326,8 @@ function drawCurve(cv,points,axes,windowData){
   const gapLimit=Math.min(3600*6,Math.max(60,(t1-t0)/Math.max(1,points.length))*3);
   if(pts.length>1){
     const g=ctx.createLinearGradient(0,padT,0,H-padB);
-    g.addColorStop(0,'rgba(24,95,165,'+(axes?.16:.08)+')');
-    g.addColorStop(1,'rgba(24,95,165,.02)');
+    g.addColorStop(0,'rgba('+appearance.colors.rgb+','+(axes?.16:.08)+')');
+    g.addColorStop(1,'rgba('+appearance.colors.rgb+',.02)');
     let run=[];
     const flush=()=>{
       if(run.length>1){
@@ -357,18 +357,18 @@ function drawCurve(cv,points,axes,windowData){
     if(adjacent){
       ctx.beginPath();ctx.moveTo(x(prev.t),y(prev.level));ctx.lineTo(px,py);
       ctx.setLineDash(p.wired?[4,3]:[]);
-      ctx.strokeStyle=p.wired?'#ba7517':'#185fa5';ctx.lineWidth=axes?2:1.6;ctx.stroke();
+      ctx.strokeStyle=p.wired?appearance.colors.orange:appearance.colors.accent;ctx.lineWidth=axes?2:1.6;ctx.stroke();
     }else if(axes){
       // 孤立点：画淡一点的小圆点，表明"这段只有零星读数"
       ctx.globalAlpha=.55;
       ctx.beginPath();ctx.arc(px,py,1.6,0,Math.PI*2);
-      ctx.fillStyle=p.wired?'#ba7517':'#185fa5';ctx.fill();
+      ctx.fillStyle=p.wired?appearance.colors.orange:appearance.colors.accent;ctx.fill();
       ctx.globalAlpha=1;
     }
     // 点数很少时补圆点：进程刚启动只有 1 个采样点，否则整张图是空的
     if(!dense){
       ctx.beginPath();ctx.arc(px,py,axes?2:1.6,0,Math.PI*2);
-      ctx.fillStyle=p.wired?'#ba7517':'#185fa5';ctx.fill();
+      ctx.fillStyle=p.wired?appearance.colors.orange:appearance.colors.accent;ctx.fill();
     }
     prev=p;
   }
@@ -417,9 +417,9 @@ function mountCurveHover(cv){
     octx.clearRect(0,0,w,h);
     if(!best||bd>60){tip.style.display='none';return;}
     const px=d.x(best.t),py=d.y(best.level);
-    octx.setLineDash([3,3]);octx.strokeStyle='rgba(17,24,39,.35)';octx.lineWidth=1;
+    octx.setLineDash([3,3]);octx.strokeStyle=appearance.colors.sub;octx.lineWidth=1;
     octx.beginPath();octx.moveTo(px,10);octx.lineTo(px,h-24);octx.stroke();octx.setLineDash([]);
-    octx.beginPath();octx.arc(px,py,4,0,Math.PI*2);octx.fillStyle='#111827';octx.fill();
+    octx.beginPath();octx.arc(px,py,4,0,Math.PI*2);octx.fillStyle=appearance.colors.text;octx.fill();
     tip.innerHTML=best.at.replace('T',' ').slice(0,16)+' · <b>'+best.level+'%</b> '+(best.wired?'有线':'无线');
     placeTip(tip,host,cv.offsetLeft+px,cv.offsetTop+py-8);
   };
@@ -476,7 +476,7 @@ function drawWeek(cv,week,height){
 
   // 今天列底色
   if(todayIdx>=0){
-    ctx.fillStyle='rgba(24,95,165,.045)';
+    ctx.fillStyle='rgba('+appearance.colors.rgb+',.045)';
     ctx.fillRect(padL+todayIdx*colW,padT,colW,plotH);
   }
 
@@ -485,14 +485,14 @@ function drawWeek(cv,week,height){
   ctx.font='10px system-ui';ctx.textBaseline='middle';ctx.textAlign='right';
   for(let h=from;h<=to;h+=step){
     const yy=padT+(h-from)/span*plotH;
-    ctx.strokeStyle=h%6===0?'#e6ecf3':'#f2f6fa';
+    ctx.strokeStyle=h%6===0?appearance.colors.line:appearance.colors.faint;
     ctx.beginPath();ctx.moveTo(padL,yy);ctx.lineTo(W-padR,yy);ctx.stroke();
-    ctx.fillStyle='#8b98a5';
+    ctx.fillStyle=appearance.colors.sub;
     ctx.fillText(hourLabel(h),padL-7,yy);
   }
   // 每天分隔线
   for(let i=0;i<=7;i++){
-    ctx.strokeStyle='#e9eef4';
+    ctx.strokeStyle=appearance.colors.line;
     ctx.beginPath();ctx.moveTo(padL+i*colW,padT);ctx.lineTo(padL+i*colW,H-padB);ctx.stroke();
   }
 
@@ -501,17 +501,17 @@ function drawWeek(cv,week,height){
     const cx=padL+i*colW+colW/2, dayNum=Number(d.date.slice(8,10));
     ctx.textAlign='center';
     if(i===todayIdx){
-      ctx.fillStyle='#185fa5';
+      ctx.fillStyle=appearance.colors.accent;
       rrect(ctx,cx-13,6,26,32,9);
-      ctx.fillStyle='#fff';
+      ctx.fillStyle=appearance.colors.contrast;
       ctx.font='10px system-ui';
       ctx.fillText(WK[i],cx,16);
       ctx.font='11px 600 system-ui';
       ctx.fillText(String(dayNum),cx,29);
     }else{
-      ctx.fillStyle='#8b98a5';ctx.font='10px system-ui';
+      ctx.fillStyle=appearance.colors.sub;ctx.font='10px system-ui';
       ctx.fillText(WK[i],cx,12);
-      ctx.fillStyle='#5b6b7c';ctx.font='11px system-ui';
+      ctx.fillStyle=appearance.colors.sub;ctx.font='11px system-ui';
       ctx.fillText(String(dayNum),cx,25);
     }
   });
@@ -522,7 +522,7 @@ function drawWeek(cv,week,height){
     const x=padL+i*colW+3, w=Math.max(2,colW-6);
     for(const seg of d.segments){
       const y1=yOf(d,seg[0]),y2=yOf(d,seg[1]),bh=Math.max(3,y2-y1);
-      ctx.fillStyle=i===todayIdx?'rgba(24,95,165,.5)':'rgba(24,95,165,.28)';
+      ctx.fillStyle=i===todayIdx?'rgba('+appearance.colors.rgb+',.5)':'rgba('+appearance.colors.rgb+',.28)';
       rrect(ctx,x,y1,w,bh,Math.min(3,w/4));
       blocks.push({x:x,y:y1,w:w,h:bh,day:d.date,s:seg[0],e:seg[1]});
     }
@@ -533,9 +533,9 @@ function drawWeek(cv,week,height){
     const nh=segOff(week.days[todayIdx],Date.now()/1000);  // 今天这一列自己的坐标
     if(nh>=from&&nh<=to){
       const yy=padT+(nh-from)/span*plotH;
-      ctx.strokeStyle='#e5533d';ctx.lineWidth=1.5;
+      ctx.strokeStyle=appearance.colors.red;ctx.lineWidth=1.5;
       ctx.beginPath();ctx.moveTo(padL+todayIdx*colW,yy);ctx.lineTo(padL+(todayIdx+1)*colW,yy);ctx.stroke();
-      ctx.fillStyle='#e5533d';
+      ctx.fillStyle=appearance.colors.red;
       ctx.beginPath();ctx.arc(padL+todayIdx*colW-1,yy,2.5,0,Math.PI*2);ctx.fill();
     }
   }
@@ -565,7 +565,7 @@ function drawWeekWide(host,week,opts){
   ax.font='10px system-ui';ax.textBaseline='middle';ax.textAlign='right';
   const step=span>14?2:1;
   for(let h=from;h<=to;h+=step){
-    ax.fillStyle='#8b98a5';
+    ax.fillStyle=appearance.colors.sub;
     ax.fillText(hourLabel(h),36,padT+(h-from)/span*plotH);
   }
 
@@ -575,29 +575,29 @@ function drawWeekWide(host,week,opts){
   ctx.clearRect(0,0,W,height);
 
   const todayIdx=week.days.findIndex(d=>d.date===week.today);
-  if(todayIdx>=0){ctx.fillStyle='rgba(24,95,165,.06)';ctx.fillRect(todayIdx*colW,padT,colW,plotH);}
+  if(todayIdx>=0){ctx.fillStyle='rgba('+appearance.colors.rgb+',.06)';ctx.fillRect(todayIdx*colW,padT,colW,plotH);}
 
   for(let h=from;h<=to;h+=step){
     const yy=padT+(h-from)/span*plotH;
-    ctx.strokeStyle=h%6===0?'#e6ecf3':'#f4f7fa';
+    ctx.strokeStyle=h%6===0?appearance.colors.line:appearance.colors.faint;
     ctx.beginPath();ctx.moveTo(0,yy);ctx.lineTo(W,yy);ctx.stroke();
   }
 
   week.days.forEach((d,i)=>{
     const x=i*colW;
-    ctx.strokeStyle='#edf1f6';
+    ctx.strokeStyle=appearance.colors.line;
     ctx.beginPath();ctx.moveTo(x,padT);ctx.lineTo(x,height-padB);ctx.stroke();
     const cx=x+colW/2, dayNum=Number(d.date.slice(8,10));
     const wd=new Date(d.date+'T00:00:00').getDay();
     const wk='日一二三四五六'[wd];
     ctx.textAlign='center';
     if(i===todayIdx){
-      ctx.fillStyle='#185fa5';rrect(ctx,cx-13,6,26,34,9);
-      ctx.fillStyle='#fff';ctx.font='10px system-ui';ctx.fillText(wk,cx,19);
+      ctx.fillStyle=appearance.colors.accent;rrect(ctx,cx-13,6,26,34,9);
+      ctx.fillStyle=appearance.colors.contrast;ctx.font='10px system-ui';ctx.fillText(wk,cx,19);
       ctx.font='12px 600 system-ui';ctx.fillText(String(dayNum),cx,33);
     }else{
-      ctx.fillStyle='#8b98a5';ctx.font='10px system-ui';ctx.fillText(wk,cx,18);
-      ctx.fillStyle='#5b6b7c';ctx.font='12px system-ui';ctx.fillText(String(dayNum),cx,32);
+      ctx.fillStyle=appearance.colors.sub;ctx.font='10px system-ui';ctx.fillText(wk,cx,18);
+      ctx.fillStyle=appearance.colors.sub;ctx.font='12px system-ui';ctx.fillText(String(dayNum),cx,32);
     }
   });
 
@@ -610,7 +610,7 @@ function drawWeekWide(host,week,opts){
       const y1=padT+(o1-from)/span*plotH;
       const y2=padT+(o2-from)/span*plotH;
       const bh=Math.max(3,y2-y1);
-      ctx.fillStyle=i===todayIdx?'rgba(24,95,165,.5)':'rgba(24,95,165,.3)';
+      ctx.fillStyle=i===todayIdx?'rgba('+appearance.colors.rgb+',.5)':'rgba('+appearance.colors.rgb+',.3)';
       rrect(ctx,x,y1,w,bh,2);
       blocks.push({x:x,y:y1,w:w,h:bh,day:d.date,s:seg[0],e:seg[1]});
     }
@@ -620,9 +620,9 @@ function drawWeekWide(host,week,opts){
     const nh=segOff(week.days[todayIdx],Date.now()/1000);
     if(nh>=from&&nh<=to){
       const yy=padT+(nh-from)/span*plotH;
-      ctx.strokeStyle='#e5533d';ctx.lineWidth=1.5;
+      ctx.strokeStyle=appearance.colors.red;ctx.lineWidth=1.5;
       ctx.beginPath();ctx.moveTo(todayIdx*colW,yy);ctx.lineTo((todayIdx+1)*colW,yy);ctx.stroke();
-      ctx.fillStyle='#e5533d';ctx.beginPath();ctx.arc(todayIdx*colW-2,yy,2.5,0,Math.PI*2);ctx.fill();
+      ctx.fillStyle=appearance.colors.red;ctx.beginPath();ctx.arc(todayIdx*colW-2,yy,2.5,0,Math.PI*2);ctx.fill();
     }
   }
   ctx.lineWidth=1;
@@ -665,6 +665,7 @@ function mountWeekWideHover(host,cv){
   };
 }
 function fitOn(cv,fn){
+  cv.redrawTheme=fn;
   if(cv._ro)cv._ro.disconnect();
   let timer=null;
   cv._ro=new ResizeObserver(()=>{clearTimeout(timer);timer=setTimeout(()=>{try{fn()}catch(_){}},120);});
@@ -719,7 +720,7 @@ function cycleRow(c,withId){
     +'<td>'+q+'</td></tr>';
 }
 function renderCycles(tbody,rows,withId,open){
-  const empty='<tr><td colspan="'+(withId?8:7)+'" style="color:#8b98a5">暂无匹配的周期记录</td></tr>';
+  const empty='<tr><td colspan="'+(withId?8:7)+'" style="color:var(--sub)">暂无匹配的周期记录</td></tr>';
   tbody.innerHTML=rows.length?rows.map(r=>cycleRow(r,withId)).join(''):empty;
   tbody.onclick=e=>{
     const tr=e.target.closest('[data-cycle]');
@@ -804,3 +805,53 @@ setInterval(loadPanels,60000);
 loadConfig().catch(e=>toast('读取配置失败：'+e,true));
 loadStatus();
 setInterval(loadStatus,5000);
+
+// 设置说明统一移到页面顶层，避开折叠面板的裁剪。
+function installHelp(){
+  let active=null, pinned=false, timer;
+  function hide(){
+    clearTimeout(timer);
+    if(active)active.tip.hidden=true;
+    active=null;
+    pinned=false;
+  }
+  function leave(){
+    if(!pinned)timer=setTimeout(hide,160);
+  }
+  function show(button,tip){
+    hide();
+    active={button,tip};
+    const r=button.getBoundingClientRect();
+    tip.hidden=false;
+    const left=Math.min(innerWidth-tip.offsetWidth-12,r.left+r.width/2-tip.offsetWidth/2);
+    tip.style.left=Math.max(12,left)+'px';
+    const above=r.top-tip.offsetHeight-8;
+    tip.style.top=(above>=8?above:r.bottom+8)+'px';
+  }
+  document.querySelectorAll('.help').forEach(button=>{
+    const tip=$(button.getAttribute('aria-describedby'));
+    document.body.append(tip);
+    button.onpointerenter=e=>{
+      if(e.pointerType==='touch')return;
+      if(active?.button===button)clearTimeout(timer);
+      else show(button,tip);
+    };
+    button.onpointerleave=leave;
+    tip.onpointerenter=()=>clearTimeout(timer);
+    tip.onpointerleave=leave;
+    button.onfocus=()=>{if(button.matches(':focus-visible'))show(button,tip)};
+    button.onblur=()=>{if(active?.button===button)hide()};
+    button.onclick=()=>{
+      if(active?.button===button&&pinned){hide();return;}
+      show(button,tip);
+      pinned=true;
+    };
+  });
+  document.addEventListener('pointerdown',e=>{
+    if(active&&!active.button.contains(e.target)&&!active.tip.contains(e.target))hide();
+  });
+  document.addEventListener('keydown',e=>{if(e.key==='Escape')hide()});
+  window.addEventListener('scroll',hide,true);
+  window.addEventListener('resize',hide);
+}
+installHelp();

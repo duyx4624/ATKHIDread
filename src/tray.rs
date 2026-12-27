@@ -76,7 +76,7 @@ pub fn run(url: String, notify: bool, app: &crate::app::App) -> Result<()> {
     // 只有手动双击启动才提示；开机自启靠 --autostart 跳过。
     // 必须在本线程创建（消息循环随后在下方启动），不能另开线程。
     if notify {
-        crate::notice::toast("hidread 已启动", &format!("设置页 {url}"), 4);
+        crate::notice::toast(&url, style, dark, app.tray_battery());
     }
 
     // 菜单事件单独一个线程，避免阻塞消息循环
@@ -154,7 +154,7 @@ fn tray_icon(style: TrayStyle, dark: bool, state: Option<(u8, bool)>) -> Result<
 }
 
 // tools/build-tray-masks.ps1 生成的 32×32 单通道透明度图层。
-fn pixels(style: TrayStyle, dark: bool, state: Option<(u8, bool)>) -> Vec<u8> {
+pub(crate) fn pixels(style: TrayStyle, dark: bool, state: Option<(u8, bool)>) -> Vec<u8> {
     const MASKS: &[u8; 17 * 1024] = include_bytes!("tray-masks.bin");
     let flat = style == TrayStyle::Flat;
     let line = if dark { 0xe2e8f0 } else { 0x354256 };

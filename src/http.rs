@@ -102,6 +102,8 @@ fn handle(mut request: Request, app: &App) {
     } else {
         match route {
             "/" => html_resp(SETTINGS_HTML.replace("{{VER}}", env!("CARGO_PKG_VERSION"))),
+            "/theme.css" => asset(include_str!("../web/theme.css"), "text/css"),
+            "/theme.js" => asset(include_str!("../web/theme.js"), "text/javascript"),
             "/index.css" => asset(include_str!("../web/index.css"), "text/css"),
             "/cycles.js" => asset(include_str!("../web/cycles.js"), "text/javascript"),
             "/explore.js" => asset(include_str!("../web/explore.js"), "text/javascript"),

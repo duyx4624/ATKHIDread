@@ -39,13 +39,19 @@ function openExplorer(kind,range,selectedDate){
     : [['week','本周'],['30','近 30 天'],['month','按月'],['year','按年']];
   const initial=presets.some(([v])=>v===range)?range:(daily?'14':curve?'7':'30');
   let state, previous, controller, cleanup, full=false;
+  let resizing;
   function clear(){
     controller?.abort();
     cleanup?.();
     cleanup=null;
     if(weekAbort)weekAbort.abort();
   }
-  explorerCleanup=clear;
+  const box=$('modal-body').parentElement;
+  explorerCleanup=()=>{
+    clear();
+    resizing?.cancel();
+    box.style.height='';
+  };
 
   function period(mode,anchor){
     let start,end;
@@ -172,6 +178,12 @@ function openExplorer(kind,range,selectedDate){
   }
 
   async function show(next){
+    const plot=$('period-plot'),info=$('period-info');
+    // 加载期间保留上次画面，锁定弹窗高度，避免居中的窗口先缩再放。
+    if(plot.hasChildNodes()){
+      box.style.height=box.offsetHeight+'px';
+      resizing?.cancel();
+    }
     clear();
     state=next;
     controls();
@@ -179,9 +191,17 @@ function openExplorer(kind,range,selectedDate){
     const single=mode==='1';
     controller=new AbortController();
     const {signal}=controller;
-    const plot=$('period-plot'),info=$('period-info');
-    plot.replaceChildren();
-    info.textContent='正在读取记录…';
+    plot.inert=true;
+    plot.setAttribute('aria-busy','true');
+    if(!plot.hasChildNodes()){
+      const height=single||curve?'410px':daily?'min(44vh,420px)':'clamp(340px,88vh - 244px,740px)';
+      plot.style.minHeight=height;
+      info.textContent='正在读取记录…';
+      box.style.height=box.offsetHeight+'px';
+    }
+    const loading=setTimeout(()=>{
+      if(!signal.aborted)info.textContent='正在读取记录…';
+    },220);
     async function get(url){
       const r=await fetch(url,{cache:'no-store',signal});
       if(!r.ok)throw Error('读取失败，请检查日期或服务状态');
@@ -212,6 +232,7 @@ function openExplorer(kind,range,selectedDate){
         (!curve||single)?get('/week?start='+start+'&days='+dayCount(start,end)):null
       ]);
       if(signal.aborted)return;
+      plot.replaceChildren();
       if(h){
         if(start==='all')$('date-fields').querySelector('input').value=h.start;
         info.textContent=(single?h.start+' 04:00 至次日 04:00':h.start+' 至 '+h.end+' · 每天 04:00 起')+' · '+(h.stats.min==null?'暂无电量记录':
@@ -226,7 +247,24 @@ function openExplorer(kind,range,selectedDate){
         else cleanup=mountPeriodWeek(plot,w,full,detail);
       }
     }catch(e){
-      if(!signal.aborted)info.textContent='无法显示记录 · '+e.message;
+      if(!signal.aborted){
+        info.textContent='无法显示记录 · '+e.message;
+        plot.replaceChildren();
+      }
+    }finally{
+      clearTimeout(loading);
+      if(!signal.aborted){
+        const from=box.offsetHeight;
+        box.style.height='';
+        plot.style.minHeight='';
+        plot.inert=false;
+        plot.removeAttribute('aria-busy');
+        const to=box.offsetHeight;
+        if(Math.abs(from-to)>2&&!matchMedia('(prefers-reduced-motion: reduce)').matches){
+          resizing=box.animate([{height:from+'px',overflow:'clip'},{height:to+'px',overflow:'clip'}],
+            {duration:350,easing:'cubic-bezier(.22,.8,.26,1)'});
+        }
+      }
     }
   }
 }
@@ -236,7 +274,7 @@ function drawCalendar(host,week,detail){
     +'<div class="calendar-caption"><span id="day-summary">点击日期查看当天电量和使用时段</span>'
     +'<span id="scale">0 小时 </span></div>';
   const grid=$('year-grid');
-  const colors=['#edf1f6','#cbe3fa','#8dbfea','#488ed0','#185fa5'];
+  const colors=['faint','heat1','heat2','heat3','accent'].map(name=>'var(--'+name+')');
   const offset=dayCount(monday(week.start),week.start)-1;
   const columns=Math.ceil((week.days.length+offset)/7);
   grid.style.gridTemplateColumns='28px repeat('+columns+',minmax(11px,1fr))';
@@ -261,6 +299,7 @@ function drawCalendar(host,week,detail){
     const hours=d.total_s/3600;
     const index=hours===0?0:hours<2?1:hours<5?2:hours<8?3:4;
     cell.dataset.date=d.date;
+    cell.style.setProperty('--delay',(col-2)*6+'ms');
     cell.disabled=d.date>week.today;
     cell.style.backgroundColor=cell.disabled?'transparent':colors[index];
     if(d.date===week.today)cell.className='today';
@@ -295,9 +334,10 @@ function mountPeriodWeek(host,w,full,detail){
     if(day && day.date<=w.today)detail(day.date);
   };
   drawWeekWide(box,w);
-  const ro=new ResizeObserver(()=>drawWeekWide(box,w,{keepScroll:true}));
+  cv.redrawTheme=()=>drawWeekWide(box,w,{keepScroll:true});
+  const ro=new ResizeObserver(cv.redrawTheme);
   ro.observe(box);
-  return ()=>ro.disconnect();
+  return ()=>{ro.disconnect();delete cv.redrawTheme;};
 }
 
 function drawDayStrip(host,d){
@@ -333,9 +373,10 @@ function mountPeriodCurve(host,h,detail){
     if(t>=h.from_s && t<h.until_s)detail(businessKey(new Date(t*1000)));
   };
   draw();
+  cv.redrawTheme=draw;
   const ro=new ResizeObserver(draw);
   ro.observe(cv);
-  return ()=>ro.disconnect();
+  return ()=>{ro.disconnect();delete cv.redrawTheme;};
 }
 
 function drawDailyCurve(cv,h){
@@ -346,12 +387,12 @@ function drawDailyCurve(cv,h){
   const y=v=>bottom-v/100*(bottom-top);
   cv.timeAt=px=>h.from_s+(px-left)/(w-left-right)*span;
   ctx.font='11px system-ui';
-  ctx.fillStyle='#66768a';
+  ctx.fillStyle=appearance.colors.sub;
   ctx.textAlign='right';
   for(let v=0;v<=100;v+=25){
     ctx.fillText(v+'%',left-6,y(v)+4);
-    ctx.fillStyle='#e9eff5';ctx.fillRect(left,y(v),w-left-right,1);
-    ctx.fillStyle='#66768a';
+    ctx.fillStyle=appearance.colors.line;ctx.fillRect(left,y(v),w-left-right,1);
+    ctx.fillStyle=appearance.colors.sub;
   }
   const count=Math.max(1,Math.floor((w-left-right)/90));
   ctx.textAlign='center';
@@ -366,15 +407,15 @@ function drawDailyCurve(cv,h){
   for(const d of h.days){
     lookup.set(d.date,d);
     const px=x(Date.parse(d.date+'T16:00:00')/1000);
-    ctx.fillStyle='#bdd9f3';
+    ctx.fillStyle=appearance.colors.range;
     ctx.fillRect(px-width/2,y(d.max),width,Math.max(2,y(d.min)-y(d.max)));
     if(prev && dayCount(prev.date,d.date)===2){
-      ctx.strokeStyle='#185fa5';ctx.lineWidth=1.5;
+      ctx.strokeStyle=appearance.colors.accent;ctx.lineWidth=1.5;
       ctx.beginPath();ctx.moveTo(prev.x,y(prev.last));ctx.lineTo(px,y(d.last));ctx.stroke();
     }
-    ctx.fillStyle='#185fa5';ctx.fillRect(px-1.25,y(d.last)-1.25,2.5,2.5);
+    ctx.fillStyle=appearance.colors.accent;ctx.fillRect(px-1.25,y(d.last)-1.25,2.5,2.5);
     if(d.wired){
-      ctx.fillStyle='#bd6b17';ctx.fillRect(px-width/2,bottom+4,width,4);
+      ctx.fillStyle=appearance.colors.orange;ctx.fillRect(px-width/2,bottom+4,width,4);
     }
     prev={...d,x:px};
   }
