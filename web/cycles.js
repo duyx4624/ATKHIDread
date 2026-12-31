@@ -46,7 +46,7 @@ function openCycles(selected){
     dispose=null;
   }
   explorerCleanup=()=>{controller.abort();clearCurve();};
-  openModal('周期记录',body=>{
+  openModal('cycles','周期记录',body=>{
     body.innerHTML='<div id="cycle-list"><div class="cycle-controls">'
       +'<label>结束日期<select id="cyc-period"><option value="all">全部时间</option>'
       +'<option value="3">近 3 个月</option><option value="6">近半年</option>'
@@ -75,16 +75,27 @@ function openCycles(selected){
     const today=businessKey(new Date());
     let all=[],filtered=[],page=0,scroll=0;
     prev.disabled=next.disabled=true;
-    function paint(){
+    // 水平展开新内容，保持表头、筛选项和滚动区域的位置稳定。
+    function reveal(el,direction){
+      if(reducedMotion.matches)return;
+      for(const animation of el.getAnimations())animation.cancel();
+      const edge=direction>0?'0 0 0 18%':direction<0?'0 18% 0 0':'0';
+      el.animate([{opacity:0,clipPath:'inset('+edge+')'},{opacity:1,clipPath:'inset(0)'}],
+        {duration:280,easing:'cubic-bezier(.22,.75,.3,1)'});
+    }
+    function paint(direction=0){
       const pages=Math.max(1,Math.ceil(filtered.length/PAGE_SIZE));
       const rows=filtered.slice(page*PAGE_SIZE,(page+1)*PAGE_SIZE);
       renderCycles(table,rows,true,showDetail);
       prev.disabled=page===0;
       next.disabled=page+1>=pages;
       $('cyc-page').textContent='第 '+(page+1)+' / '+pages+' 页 · 共 '+filtered.length+' 条';
+      $('cycle-scroll').classList.toggle('paged',pages>1);
       $('cycle-scroll').scrollTop=0;
+      if(!list.hidden)reveal(table,direction);
     }
     function filter(){
+      const height=modalBox.offsetHeight;
       const mode=period.value;
       year.parentElement.hidden=mode!=='year';
       from.parentElement.hidden=to.parentElement.hidden=mode!=='custom';
@@ -118,8 +129,10 @@ function openCycles(selected){
       download.disabled=!filtered.length;
       page=0;
       paint();
+      if(!list.hidden)animateModalHeight(height);
     }
     function showDetail(c){
+      const height=modalBox.offsetHeight;
       clearCurve();
       scroll=$('cycle-scroll').scrollTop;
       selectedRow=c.cycle_id;
@@ -132,6 +145,11 @@ function openCycles(selected){
         +' · '+level(c.start_level)+' → '+level(c.end_level)+' · 时长 '+c.duration_text
         +' · 在线 '+(c.online_recorded?c.online_text:'未记录')+' · '+(QL[c.quality]||c.quality);
       plot.textContent='正在读取周期曲线…';
+      plot.setAttribute('aria-busy','true');
+      if(table.hasChildNodes()){
+        reveal(detail,1);
+        animateModalHeight(height);
+      }
       curveController=new AbortController();
       const {signal}=curveController;
       fetch('/history?cycle='+c.cycle_id+'&max=3500',{signal,cache:'no-store'})
@@ -145,18 +163,27 @@ function openCycles(selected){
           }
           plot.replaceChildren();
           dispose=mountPeriodCurve(plot,h,null);
-        }).catch(e=>{if(!signal.aborted)plot.textContent=e.message;});
+        }).catch(e=>{if(!signal.aborted)plot.textContent=e.message;})
+        .finally(()=>{
+          if(signal.aborted)return;
+          const height=modalBox.offsetHeight;
+          plot.removeAttribute('aria-busy');
+          animateModalHeight(height);
+        });
     }
     $('cyc-back').onclick=()=>{
+      const height=modalBox.offsetHeight;
       clearCurve();
       $('modal-title').textContent='周期记录';
       detail.hidden=true;
       list.hidden=false;
+      reveal(list,-1);
+      animateModalHeight(height);
       $('cycle-scroll').scrollTop=scroll;
       table.querySelector('[data-cycle="'+selectedRow+'"] button')?.focus({preventScroll:true});
     };
-    prev.onclick=()=>{page--;paint();};
-    next.onclick=()=>{page++;paint();};
+    prev.onclick=()=>{page--;paint(-1);};
+    next.onclick=()=>{page++;paint(1);};
     download.onclick=()=>exportCycles(filtered);
     if(selected)showDetail(selected);
     fetch('/cycles?limit=all',{signal:controller.signal,cache:'no-store'})

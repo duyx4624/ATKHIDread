@@ -234,17 +234,67 @@ function fitCanvas(cv,h){
   const ctx=cv.getContext('2d');ctx.setTransform(d,0,0,d,0,0);
   return {ctx,w,hh};
 }
-function drawCurve(cv,points,axes,windowData){
-  const preview=cv.id==='curve-thumb';
-  const {ctx,w:W,hh:H}=fitCanvas(cv,axes&&!preview?380:0);
+function drawCurveGrid(ctx,W,H,t0,t1){
+  const padL=42,padR=14,padT=14,padB=26;
+  const x=t=>padL+(t-t0)/((t1-t0)||1)*(W-padL-padR);
+  const y=v=>H-padB-(v/100)*(H-padT-padB);
+  ctx.strokeStyle=appearance.colors.line;ctx.lineWidth=1;ctx.font='10px system-ui';ctx.textAlign='right';
+  for(let v=0;v<=100;v+=25){ctx.beginPath();ctx.moveTo(padL,y(v));ctx.lineTo(W-padR,y(v));ctx.stroke();ctx.fillStyle=appearance.colors.sub;ctx.fillText(v+'%',padL-6,y(v)+3);}
+  const span=(t1-t0)/3600;
+  let stepH=6, dateLabel=false;
+  if(span>48){ stepH=Math.max(24,Math.ceil(span/Math.max(2,Math.floor((W-64)/75))/24)*24); dateLabel=true; }
+  else if(span>24){ stepH=12; }
+  else if(span<12){ stepH=Math.max(1,Math.ceil(span*60/Math.min(8,Math.max(2,Math.floor((W-64)/65)))))/60; }
+  ctx.textAlign='center';
+  // 缩放时固定刻度基准，避免起点每移动一天就重排全部标签。
+  const anchor=new Date(t1*1000);
+  if(dateLabel)anchor.setHours(0,0,0,0);
+  const step=stepH*3600;
+  const endTick=anchor.getTime()/1000;
+  const startT=endTick-Math.floor((endTick-t0)/step)*step;
+  for(let t=startT;t<=t1;t+=step){
+    const dd=new Date(t*1000);
+    ctx.strokeStyle=appearance.colors.faint;ctx.beginPath();ctx.moveTo(x(t),padT);ctx.lineTo(x(t),H-padB);ctx.stroke();
+    ctx.fillStyle=appearance.colors.sub;
+    const date=dayKey(dd);
+    const lbl=dateLabel?(span>24*365?date.slice(0,7):date.slice(5)):hhmm(t);
+    ctx.fillText(lbl,x(t),H-6);
+  }
+
+  // 每天 0 点的分隔线：让跨天的曲线一眼能切开
+  if(span>24 && span<=24*31){
+    ctx.save();
+    ctx.strokeStyle=appearance.colors.line;
+    ctx.lineWidth=1;
+    ctx.setLineDash([4,4]);
+    const d=new Date(t0*1000);
+    d.setHours(0,0,0,0);
+    if(d.getTime()/1000<t0)d.setDate(d.getDate()+1);
+    for(;d.getTime()/1000<=t1;d.setDate(d.getDate()+1)){
+      const px=x(d.getTime()/1000);
+      ctx.beginPath();
+      ctx.moveTo(px,padT);
+      ctx.lineTo(px,H-padB);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+}
+
+function drawCurve(cv,points,axes,windowData,layer){
+  const preview=cv?.id==='curve-thumb';
+  const {ctx,w:W,hh:H}=layer||fitCanvas(cv,axes&&!preview?380:0);
   ctx.clearRect(0,0,W,H);
   const padL=axes?42:4,padB=axes?26:4,padT=axes?14:6,padR=axes?14:8;
   const pts=points.filter(p=>p.level!==null);
+  if(!pts.length&&layer)return;
   if(!pts.length){ctx.fillStyle=appearance.colors.sub;ctx.font='12px system-ui';ctx.textAlign='left';ctx.fillText('暂无数据',padL+4,H/2);return;}
   const t0=windowData?.from_s ?? points[0].t;
   const t1=windowData?.until_s ?? (points[points.length-1].t||t0+1);
   const x=t=>padL+(t-t0)/((t1-t0)||1)*(W-padL-padR);
   const y=v=>H-padB-(v/100)*(H-padT-padB);
+
+  if(axes&&!layer)drawCurveGrid(ctx,W,H,t0,t1);
 
   // 离线底带：先把碎片合并，再过滤过窄的段——
   // 鼠标休眠时采样点是"离线-在线-离线"交替的，逐点画会变成满屏竖条
@@ -272,53 +322,6 @@ function drawCurve(cv,points,axes,windowData){
       const xa=x(band[0]),xb=x(band[1]);
       if(xb-xa<8)continue;   // 太窄的碎片不画，纯噪音
       ctx.fillRect(xa,padT,xb-xa,H-padT-padB);
-    }
-  }
-
-  if(axes){
-    ctx.strokeStyle=appearance.colors.line;ctx.lineWidth=1;ctx.font='10px system-ui';ctx.textAlign='right';
-    for(let v=0;v<=100;v+=25){ctx.beginPath();ctx.moveTo(padL,y(v));ctx.lineTo(W-padR,y(v));ctx.stroke();ctx.fillStyle=appearance.colors.sub;ctx.fillText(v+'%',padL-6,y(v)+3);}
-    const span=(t1-t0)/3600;
-    let stepH=6, dateLabel=false;
-    if(span>48){ stepH=Math.max(24,Math.ceil(span/Math.max(2,Math.floor((W-64)/75))/24)*24); dateLabel=true; }
-    else if(span>24){ stepH=12; }
-    else if(span<12){ stepH=Math.max(1,Math.ceil(span*60/Math.min(8,Math.max(2,Math.floor((W-64)/65)))))/60; }
-    ctx.textAlign='center';
-    // 日期标签从当天 0 点起排，与下面每天的分隔线对齐
-    let startT=t0;
-    if(dateLabel){
-      const d0=new Date(t0*1000);
-      d0.setHours(0,0,0,0);
-      if(d0.getTime()/1000<t0)d0.setDate(d0.getDate()+1);
-      startT=d0.getTime()/1000;
-    }
-    for(let t=startT;t<=t1;t+=stepH*3600){
-      const dd=new Date(t*1000);
-      ctx.strokeStyle=appearance.colors.faint;ctx.beginPath();ctx.moveTo(x(t),padT);ctx.lineTo(x(t),H-padB);ctx.stroke();
-      ctx.fillStyle=appearance.colors.sub;
-      const lbl=dateLabel
-        ?String(dd.getMonth()+1).padStart(2,'0')+'-'+String(dd.getDate()).padStart(2,'0')
-        :hhmm(t);
-      ctx.fillText(lbl,x(t),H-6);
-    }
-
-    // 每天 0 点的分隔线：让跨天的曲线一眼能切开
-    if(span>24 && span<=24*31){
-      ctx.save();
-      ctx.strokeStyle=appearance.colors.line;
-      ctx.lineWidth=1;
-      ctx.setLineDash([4,4]);
-      const d=new Date(t0*1000);
-      d.setHours(0,0,0,0);
-      if(d.getTime()/1000<t0)d.setDate(d.getDate()+1);
-      for(;d.getTime()/1000<=t1;d.setDate(d.getDate()+1)){
-        const px=x(d.getTime()/1000);
-        ctx.beginPath();
-        ctx.moveTo(px,padT);
-        ctx.lineTo(px,H-padB);
-        ctx.stroke();
-      }
-      ctx.restore();
     }
   }
 
@@ -373,6 +376,7 @@ function drawCurve(cv,points,axes,windowData){
     prev=p;
   }
   ctx.setLineDash([]);
+  if(layer)return;
   cv._curve={points,axes,x,y,W,H};
   cv.timeAt=px=>Math.floor(t0+(px-padL)/(W-padL-padR)*(t1-t0));
   if(axes&&!preview)mountCurveHover(cv);
@@ -543,48 +547,75 @@ function drawWeek(cv,week,height){
   cv._wkBlocks=blocks;
 }
 // 多日宽视图：左侧固定时间轴 + 右侧横向拖动
-function drawWeekWide(host,week,opts){
-  opts = opts || {};
+function drawWeekWide(host,week,previous){
   const axis=host.querySelector('#week-axis');
   const cv=host.querySelector('#week-big');
   const sc=host.querySelector('#week-scroll');
   // 高度跟着窗口走：大屏更长，小屏不溢出
-  const height=Math.min(740,Math.max(340,window.innerHeight*0.88-244)),padT=46,padB=10;
+  const height=Math.min(740,Math.max(340,window.innerHeight*0.88-244));
   const dpr=window.devicePixelRatio||1;
   const cols=week.days.length;
-  const from=week.range.from,to=week.range.to,span=Math.max(1,to-from);
-  const plotH=height-padT-padB;
   // 获取右侧滚动容器的宽度（如果没有，则用总宽减去左侧时间轴的 42px）
   const availW = sc.clientWidth || (host.clientWidth - 42);
   // 最小列宽 34px，如果空间足够则自动拉宽填满
-  const colW = Math.max(34, Math.floor(availW / cols));
+  const colW = Math.max(34, availW / cols);
   const W = cols * colW;
+  // 在月长变化时预留横向滚动条的位置，保持图表垂直位置不变。
+  sc.style.minHeight=height+8+'px';
   axis.width=Math.round(42*dpr);axis.height=Math.round(height*dpr);
   axis.style.height=height+'px';
-  const ax=axis.getContext('2d');ax.setTransform(dpr,0,0,dpr,0,0);ax.clearRect(0,0,42,height);
-  ax.font='10px system-ui';ax.textBaseline='middle';ax.textAlign='right';
-  const step=span>14?2:1;
-  for(let h=from;h<=to;h+=step){
-    ax.fillStyle=appearance.colors.sub;
-    ax.fillText(hourLabel(h),36,padT+(h-from)/span*plotH);
-  }
-
   cv.width=Math.round(W*dpr);cv.height=Math.round(height*dpr);
   cv.style.width=W+'px';cv.style.height=height+'px';
-  const ctx=cv.getContext('2d');ctx.setTransform(dpr,0,0,dpr,0,0);
+  if(previous)sc.scrollLeft=sc.scrollWidth;
+  const ax=axis.getContext('2d'),ctx=cv.getContext('2d');
+  ax.setTransform(dpr,0,0,dpr,0,0);
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+  const target={...week.range,colW,days:week.days,start:week.days[0].date,offset:0};
+  const draw=view=>{
+    cv.weekView=view;
+    drawWeekFrame(ax,ctx,W,height,view,week.today);
+  };
+  cv.columnWidth=colW;
+  mountWeekWideHover(host,cv);
+  if(!previous||reducedMotion.matches){
+    draw(target);
+    return;
+  }
+  // 按业务日合并两段日期，在同一个滚动视口内插值列宽和起点。
+  const dates=new Map([...previous.days,...week.days].map(d=>[d.date,d]));
+  const days=Array.from(dates.values()).sort((a,b)=>a.date.localeCompare(b.date));
+  const start=days[0].date;
+  const x0=previous.offset+sc.scrollLeft+(dayCount(previous.start,start)-1)*previous.colW;
+  const x1=(dayCount(target.start,start)-1)*colW;
+  const mix=(a,b,p)=>a+(b-a)*p;
+  sc.inert=true;
+  return animateTimeline(p=>{
+    draw({days,start,offset:mix(x0,x1,p),colW:mix(previous.colW,colW,p),
+      from:mix(previous.from,target.from,p),to:mix(previous.to,target.to,p)});
+  },()=>{sc.inert=false;draw(target);});
+}
+
+function drawWeekFrame(ax,ctx,W,height,view,today){
+  const {days,start,offset,colW,from,to}=view;
+  const padT=46,padB=10,plotH=height-padT-padB,span=Math.max(1,to-from);
+  ax.clearRect(0,0,42,height);
   ctx.clearRect(0,0,W,height);
+  ax.font='10px system-ui';ax.textBaseline='middle';ax.textAlign='right';
+  const step=span>14?2:1;
+  const positions=days.map(d=>offset+(dayCount(start,d.date)-1)*colW);
+  const todayIdx=days.findIndex(d=>d.date===today);
+  if(todayIdx>=0){ctx.fillStyle='rgba('+appearance.colors.rgb+',.06)';ctx.fillRect(positions[todayIdx],padT,colW,plotH);}
 
-  const todayIdx=week.days.findIndex(d=>d.date===week.today);
-  if(todayIdx>=0){ctx.fillStyle='rgba('+appearance.colors.rgb+',.06)';ctx.fillRect(todayIdx*colW,padT,colW,plotH);}
-
-  for(let h=from;h<=to;h+=step){
+  for(let h=Math.ceil(from/step)*step;h<=to;h+=step){
     const yy=padT+(h-from)/span*plotH;
+    ax.fillStyle=appearance.colors.sub;
+    ax.fillText(hourLabel(h),36,yy);
     ctx.strokeStyle=h%6===0?appearance.colors.line:appearance.colors.faint;
     ctx.beginPath();ctx.moveTo(0,yy);ctx.lineTo(W,yy);ctx.stroke();
   }
 
-  week.days.forEach((d,i)=>{
-    const x=i*colW;
+  days.forEach((d,i)=>{
+    const x=positions[i];
     ctx.strokeStyle=appearance.colors.line;
     ctx.beginPath();ctx.moveTo(x,padT);ctx.lineTo(x,height-padB);ctx.stroke();
     const cx=x+colW/2, dayNum=Number(d.date.slice(8,10));
@@ -602,11 +633,12 @@ function drawWeekWide(host,week,opts){
   });
 
   const blocks=[];
-  week.days.forEach((d,i)=>{
-    const x=i*colW+2,w=colW-4;
+  days.forEach((d,i)=>{
+    const x=positions[i]+2,w=colW-4;
     for(const seg of d.segments){
-      const o1=Math.min(to,Math.max(from,segOff(d,seg[0])));
-      const o2=Math.min(to,Math.max(from,segOff(d,seg[1])));
+      const o1=Math.max(from,segOff(d,seg[0]));
+      const o2=Math.min(to,segOff(d,seg[1]));
+      if(o2<=o1)continue;
       const y1=padT+(o1-from)/span*plotH;
       const y2=padT+(o2-from)/span*plotH;
       const bh=Math.max(3,y2-y1);
@@ -617,22 +649,16 @@ function drawWeekWide(host,week,opts){
   });
 
   if(todayIdx>=0){
-    const nh=segOff(week.days[todayIdx],Date.now()/1000);
+    const nh=segOff(days[todayIdx],Date.now()/1000);
     if(nh>=from&&nh<=to){
       const yy=padT+(nh-from)/span*plotH;
       ctx.strokeStyle=appearance.colors.red;ctx.lineWidth=1.5;
-      ctx.beginPath();ctx.moveTo(todayIdx*colW,yy);ctx.lineTo((todayIdx+1)*colW,yy);ctx.stroke();
-      ctx.fillStyle=appearance.colors.red;ctx.beginPath();ctx.arc(todayIdx*colW-2,yy,2.5,0,Math.PI*2);ctx.fill();
+      ctx.beginPath();ctx.moveTo(positions[todayIdx],yy);ctx.lineTo(positions[todayIdx]+colW,yy);ctx.stroke();
+      ctx.fillStyle=appearance.colors.red;ctx.beginPath();ctx.arc(positions[todayIdx]-2,yy,2.5,0,Math.PI*2);ctx.fill();
     }
   }
   ctx.lineWidth=1;
-  cv._wkBlocks=blocks;
-  cv.columnWidth=colW;
-  mountWeekWideHover(host,cv);
-  // 默认停在最右：打开就看到最近几天
-  if (!opts.keepScroll) {
-    requestAnimationFrame(()=>{sc.scrollLeft=sc.scrollWidth;});
-  }
+  ctx.canvas._wkBlocks=blocks;
 }
 function mountWeekWideHover(host,cv){
   const sc=host.querySelector('#week-scroll');
@@ -765,27 +791,68 @@ async function loadPanels(){
     }
   }catch(e){}
 }
-const modal=$('modal');
-let modalVersion=0;
-function openModal(title,build){
+const modal=$('modal'),modalBox=modal.querySelector('.modal-box');
+const reducedMotion=matchMedia('(prefers-reduced-motion: reduce)');
+let modalVersion=0,modalPanel,modalMotion,modalResize;
+
+function animateModalHeight(from){
+  modalResize?.cancel();
+  const to=modalBox.offsetHeight;
+  if(Math.abs(from-to)>2&&!reducedMotion.matches){
+    modalResize=modalBox.animate([{height:from+'px',overflow:'clip'},{height:to+'px',overflow:'clip'}],
+      {duration:350,easing:'cubic-bezier(.22,.8,.26,1)'});
+  }
+}
+
+// 用卡片和弹窗的中心偏移、宽高比还原卡片位置。关闭时重新测量，以适应页面滚动。
+function panelFrame(){
+  const p=modalPanel.getBoundingClientRect(),b=modalBox.getBoundingClientRect();
+  if(!p.width||!p.height||p.bottom<=0||p.top>=innerHeight||p.right<=0||p.left>=innerWidth){
+    return {transform:'scale(.96)',opacity:0};
+  }
+  const x=p.left-b.left+(p.width-b.width)/2,y=p.top-b.top+(p.height-b.height)/2;
+  return {transform:'translate('+x+'px,'+y+'px) scale('+p.width/b.width+','+p.height/b.height+')',opacity:0};
+}
+
+function openModal(kind,title,build){
   modalVersion++;
+  modalMotion?.cancel();
+  modalResize?.cancel();
+  modalBox.style.height='';
+  modalPanel=document.querySelector('.more[data-zoom="'+kind+'"]').closest('.panel');
   $('modal-title').textContent=title;
   const body=$('modal-body');body.innerHTML='';
   modal.classList.remove('closing');
   modal.classList.add('show');
-  modal.firstElementChild.inert=false;
+  modalBox.inert=false;
   build(body);
+  if(!reducedMotion.matches){
+    modalMotion=modalBox.animate([panelFrame(),{transform:'none',opacity:1}],
+      {duration:400,easing:'cubic-bezier(.2,.8,.25,1)'});
+  }
 }
 async function closeModal(){
   if(!modal.classList.replace('show','closing'))return;
-  const version=modalVersion,box=modal.firstElementChild;
-  box.inert=true;
-  const transitions=[...modal.getAnimations(),...box.getAnimations()];
-  if(transitions.length)await Promise.allSettled(transitions.map(t=>t.finished));
-  if(version!==modalVersion)return;
-  modal.classList.remove('closing');
+  const version=modalVersion;
+  modalBox.inert=true;
+  // 从当前动画帧收回，冻结高度并终止加载，避免关闭途中内容变化。
+  const style=getComputedStyle(modalBox);
+  const current={transform:style.transform,opacity:style.opacity};
+  const height=modalBox.offsetHeight;
   stopExplorer();
   if(weekAbort){weekAbort.abort();weekAbort=null;}
+  modalMotion?.cancel();
+  modalResize?.cancel();
+  modalBox.style.height=height+'px';
+  if(!reducedMotion.matches){
+    modalMotion=modalBox.animate([current,panelFrame()],
+      {duration:300,easing:'cubic-bezier(.4,0,.3,1)',fill:'forwards'});
+    await modalMotion.finished.catch(()=>{});
+  }
+  if(version!==modalVersion)return;
+  modal.classList.remove('closing');
+  modalMotion?.cancel();
+  modalBox.style.height='';
   $('modal-body').replaceChildren();
 }
 $('modal-close').addEventListener('click',closeModal);

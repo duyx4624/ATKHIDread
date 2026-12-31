@@ -134,8 +134,9 @@ tr[data-day]{cursor:pointer;font-variant-numeric:tabular-nums}
 tr[data-day]:hover,tr[data-day]:focus-within{background:var(--hover)}
 tr[data-day]:hover .day-link{text-decoration:underline}
 .daily-meter{display:block;min-width:55px;background:linear-gradient(90deg,var(--meter) var(--used),transparent var(--used));padding:0 5px;border-radius:3px}
-#daily-scroll{max-height:calc(88vh - 228px);min-height:100px;overflow:auto}
-.modal-box .daily-table{border-collapse:separate;border-spacing:0}
+#daily-scroll{height:min(480px,calc(88vh - 228px));min-height:100px;overflow:auto}
+.modal-box .daily-table{height:100%;border-collapse:separate;border-spacing:0}
+.daily-table thead{height:30px}
 .daily-table thead th{position:sticky;top:0;background:var(--card);z-index:1}
 .daily-table tbody td{padding:6px;border-bottom:1px solid var(--faint)}
 .daily-table td:nth-child(3){width:24%}
@@ -143,7 +144,8 @@ tr[data-day]:hover .day-link{text-decoration:underline}
 #period-info a:hover{text-decoration:underline}
 @media(max-width:720px){
   #period-info a{display:block;margin-left:0;float:none}
-  #daily-scroll{max-height:calc(96vh - 290px)}
+  #daily-scroll{height:min(480px,calc(96vh - 290px))}
+  #period-info.daily-info{min-height:calc(4.8em + 18px)}
   #period-tabs.daily-tabs{grid-template-columns:repeat(5,minmax(0,1fr));gap:4px}
   #period-tabs.daily-tabs button{padding-inline:1px}
   .daily-table tr>:first-child{position:sticky;left:0;background:var(--card);z-index:1}
@@ -155,6 +157,7 @@ tr[data-day]:hover .day-link{text-decoration:underline}
 #period-tabs[hidden],#axis-option[hidden]{display:none}
 .period-nav{margin:12px 0;font-size:13px;color:var(--sub)}
 .period-nav button,.period-nav input:not([type=checkbox]){border:1px solid var(--line);border-radius:7px;background:var(--card);color:var(--text);padding:6px 10px;font:inherit}
+#date-fields input{min-height:37px}
 .period-nav button{cursor:pointer}
 .period-nav button:disabled{opacity:.4;cursor:default}
 .period-nav button:enabled:hover,.range-tabs button:hover{border-color:var(--accent);color:var(--accent)}
@@ -189,6 +192,7 @@ tr[data-day]:hover .day-link{text-decoration:underline}
   #date-fields{order:2;flex-basis:100%;gap:4px}
   #date-fields input{min-width:0;flex:1;padding:5px 2px}
   #axis-option{margin-left:0}
+  #period-info.week-info{min-height:calc(3.2em + 18px)}
   .strip-labels{font-size:9px}
   #period-tabs{display:grid;grid-template-columns:repeat(4,1fr)}
   #period-tabs button{text-align:center}
@@ -203,7 +207,9 @@ tr[data-day]:hover .day-link{text-decoration:underline}
 #cyc-stats>div{background:var(--bg);padding:12px 16px;border-radius:9px}
 #cyc-stats span{color:var(--sub);font-size:12px}
 #cyc-stats strong{display:block;font-size:20px;font-weight:600;font-variant-numeric:tabular-nums}
-#cycle-scroll{max-height:46vh;overflow:auto}
+#cycle-scroll{--list-height:46vh;max-height:var(--list-height);overflow:auto}
+#cycle-scroll.paged{height:var(--list-height)}
+#cyc-plot[aria-busy]{min-height:406px}
 .cycle-table thead th{position:sticky;top:0;background:var(--card);z-index:1}
 .cycle-table td{border-bottom:1px solid var(--faint)}
 tr[data-cycle]{cursor:pointer;font-variant-numeric:tabular-nums}
@@ -218,7 +224,7 @@ tr[data-cycle]:hover,tr[data-cycle]:focus-within{background:var(--hover)}
   .cycle-controls{gap:6px}
   .cycle-controls label{flex:1 1 40%}
   .cycle-controls button{width:100%}
-  #cycle-scroll{max-height:32vh}
+  #cycle-scroll{--list-height:32vh}
   .cycle-table tr>:first-child{position:sticky;left:0;background:var(--card);z-index:1}
   .cycle-table thead tr>:first-child{z-index:2}
 }
@@ -239,20 +245,15 @@ button.help:hover,button.help:focus-visible{background:var(--meter);color:var(--
 [data-theme=dark] #modal{background:#030914a8}
 #save:enabled:hover{filter:brightness(1.1)}
 @keyframes reveal{from{opacity:0;transform:translateY(5px)}}
-@keyframes plot-in{from{opacity:.55;transform:translateY(18px)}}
+@keyframes fade-in{from{opacity:0}}
 @keyframes day-in{from{opacity:.42;transform:translateY(6px) scale(.55)}}
 @media(prefers-reduced-motion:no-preference){
-  #modal.show{transition:background-color .28s ease-out}
-  #modal.show .modal-box{transition:opacity .4s ease-out,transform .4s cubic-bezier(.2,.8,.25,1)}
-  @starting-style{
-    #modal.show{background-color:transparent}
-    #modal.show .modal-box{opacity:.15;transform:translateY(32px) scale(.94)}
-  }
-  #modal.closing{background-color:transparent;transition:background-color .2s ease-in}
-  #modal.closing .modal-box{opacity:0;transform:translateY(18px) scale(.96);transition:opacity .2s ease-in,transform .2s ease-in}
-  #period-plot>*{animation:plot-in .36s cubic-bezier(.2,.75,.3,1)}
+  #modal.show{transition:background-color .25s ease-out}
+  @starting-style{#modal.show{background-color:transparent}}
+  #modal.closing{background-color:transparent;transition:background-color .25s ease-in}
+  #m-daily,#cyc-stats>div,#cyc-plot .period-curve{animation:fade-in .24s ease-out}
   #year-grid button{animation:day-in .32s cubic-bezier(.2,.75,.3,1) var(--delay) backwards}
-  #cycle-list:not([hidden]),#cycle-detail:not([hidden]),[role=tooltip]:not([hidden]){animation:reveal .16s ease-out}
+  [role=tooltip]:not([hidden]){animation:reveal .16s ease-out}
   @supports (interpolate-size:allow-keywords){
     details{interpolate-size:allow-keywords}
     details::details-content{height:0;overflow:clip;transition:height .22s ease,content-visibility .22s allow-discrete}
