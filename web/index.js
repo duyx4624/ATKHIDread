@@ -235,7 +235,7 @@ function fitCanvas(cv,h){
   return {ctx,w,hh};
 }
 function drawCurveGrid(ctx,W,H,t0,t1){
-  const padL=42,padR=14,padT=14,padB=26;
+  const padL=42,padR=14,padT=26,padB=26;
   const x=t=>padL+(t-t0)/((t1-t0)||1)*(W-padL-padR);
   const y=v=>H-padB-(v/100)*(H-padT-padB);
   ctx.strokeStyle=appearance.colors.line;ctx.lineWidth=1;ctx.font='10px system-ui';ctx.textAlign='right';
@@ -254,30 +254,11 @@ function drawCurveGrid(ctx,W,H,t0,t1){
   const startT=endTick-Math.floor((endTick-t0)/step)*step;
   for(let t=startT;t<=t1;t+=step){
     const dd=new Date(t*1000);
-    ctx.strokeStyle=appearance.colors.faint;ctx.beginPath();ctx.moveTo(x(t),padT);ctx.lineTo(x(t),H-padB);ctx.stroke();
+    ctx.fillStyle=appearance.colors.line;ctx.fillRect(x(t),H-padB,1,4);
     ctx.fillStyle=appearance.colors.sub;
     const date=dayKey(dd);
     const lbl=dateLabel?(span>24*365?date.slice(0,7):date.slice(5)):hhmm(t);
     ctx.fillText(lbl,x(t),H-6);
-  }
-
-  // 每天 0 点的分隔线：让跨天的曲线一眼能切开
-  if(span>24 && span<=24*31){
-    ctx.save();
-    ctx.strokeStyle=appearance.colors.line;
-    ctx.lineWidth=1;
-    ctx.setLineDash([4,4]);
-    const d=new Date(t0*1000);
-    d.setHours(0,0,0,0);
-    if(d.getTime()/1000<t0)d.setDate(d.getDate()+1);
-    for(;d.getTime()/1000<=t1;d.setDate(d.getDate()+1)){
-      const px=x(d.getTime()/1000);
-      ctx.beginPath();
-      ctx.moveTo(px,padT);
-      ctx.lineTo(px,H-padB);
-      ctx.stroke();
-    }
-    ctx.restore();
   }
 }
 
@@ -285,8 +266,8 @@ function drawCurve(cv,points,axes,windowData,layer){
   const preview=cv?.id==='curve-thumb';
   const {ctx,w:W,hh:H}=layer||fitCanvas(cv,axes&&!preview?380:0);
   ctx.clearRect(0,0,W,H);
-  const padL=axes?42:4,padB=axes?26:4,padT=axes?14:6,padR=axes?14:8;
-  const pts=points.filter(p=>p.level!==null);
+  const padL=axes?42:4,padB=axes?26:4,padT=axes?26:6,padR=axes?14:8;
+  const pts=points.filter(hasBatteryReading);
   if(!pts.length&&layer)return;
   if(!pts.length){ctx.fillStyle=appearance.colors.sub;ctx.font='12px system-ui';ctx.textAlign='left';ctx.fillText('暂无数据',padL+4,H/2);return;}
   const t0=windowData?.from_s ?? points[0].t;
@@ -296,88 +277,9 @@ function drawCurve(cv,points,axes,windowData,layer){
 
   if(axes&&!layer)drawCurveGrid(ctx,W,H,t0,t1);
 
-  // 离线底带：先把碎片合并，再过滤过窄的段——
-  // 鼠标休眠时采样点是"离线-在线-离线"交替的，逐点画会变成满屏竖条
-  if(axes){
-    const bands=[];
-    let start=null;
-    for(const p of points){
-      const off=(p.level===null||p.link==='offline');
-      if(off&&start===null)start=p.t;
-      if(!off&&start!==null){bands.push([start,p.t]);start=null;}
-    }
-    if(start!==null)bands.push([start,t1]);
-
-    // 相邻离线段的间隔不到 2.5 个采样间隔就并成一段
-    const gapTol=Math.max(1,(t1-t0)/Math.max(1,points.length))*2.5;
-    const merged=[];
-    for(const b of bands){
-      const last=merged[merged.length-1];
-      if(last&&(b[0]-last[1])<=gapTol)last[1]=b[1];
-      else merged.push([b[0],b[1]]);
-    }
-
-    ctx.fillStyle='rgba(148,163,184,.13)';
-    for(const band of merged){
-      const xa=x(band[0]),xb=x(band[1]);
-      if(xb-xa<8)continue;   // 太窄的碎片不画，纯噪音
-      ctx.fillRect(xa,padT,xb-xa,H-padT-padB);
-    }
-  }
-
-  // 渐变面积（缩略图铺淡色，放大图更明显）
-  const gapLimit=Math.min(3600*6,Math.max(60,(t1-t0)/Math.max(1,points.length))*3);
-  if(pts.length>1){
-    const g=ctx.createLinearGradient(0,padT,0,H-padB);
-    g.addColorStop(0,'rgba('+appearance.colors.rgb+','+(axes?.16:.08)+')');
-    g.addColorStop(1,'rgba('+appearance.colors.rgb+',.02)');
-    let run=[];
-    const flush=()=>{
-      if(run.length>1){
-        ctx.beginPath();ctx.moveTo(x(run[0].t),H-padB);
-        run.forEach(p=>ctx.lineTo(x(p.t),y(p.level)));
-        ctx.lineTo(x(run[run.length-1].t),H-padB);ctx.closePath();
-        ctx.fillStyle=g;ctx.fill();
-      }
-      run=[];
-    };
-    for(const p of points){
-      if(p.level===null){flush();continue;}
-      if(run.length && p.t-run[run.length-1].t>gapLimit)flush();
-      run.push(p);
-    }
-    flush();
-  }
-
-  let prev=null;
-  // 点太密时不再逐个画圆点，否则 24h/461 点会糊成一条色带
-  const dense=points.length>140;
-  // 间隔超过约 3 个采样周期就断开：离线期间零星读到的点不该连成直线
-  for(const p of points){
-    if(p.level===null){prev=null;continue;}
-    const px=x(p.t),py=y(p.level);
-    const adjacent=prev&&(p.t-prev.t)<=gapLimit;
-    if(adjacent){
-      ctx.beginPath();ctx.moveTo(x(prev.t),y(prev.level));ctx.lineTo(px,py);
-      ctx.setLineDash(p.wired?[4,3]:[]);
-      ctx.strokeStyle=p.wired?appearance.colors.orange:appearance.colors.accent;ctx.lineWidth=axes?2:1.6;ctx.stroke();
-    }else if(axes){
-      // 孤立点：画淡一点的小圆点，表明"这段只有零星读数"
-      ctx.globalAlpha=.55;
-      ctx.beginPath();ctx.arc(px,py,1.6,0,Math.PI*2);
-      ctx.fillStyle=p.wired?appearance.colors.orange:appearance.colors.accent;ctx.fill();
-      ctx.globalAlpha=1;
-    }
-    // 点数很少时补圆点：进程刚启动只有 1 个采样点，否则整张图是空的
-    if(!dense){
-      ctx.beginPath();ctx.arc(px,py,axes?2:1.6,0,Math.PI*2);
-      ctx.fillStyle=p.wired?appearance.colors.orange:appearance.colors.accent;ctx.fill();
-    }
-    prev=p;
-  }
-  ctx.setLineDash([]);
+  drawBatteryTrace(ctx,points,x,y,t1-t0,{compact:preview,markers:!layer});
   if(layer)return;
-  cv._curve={points,axes,x,y,W,H};
+  cv._curve={points:pts,axes,x,y,W,H};
   cv.timeAt=px=>Math.floor(t0+(px-padL)/(W-padL-padR)*(t1-t0));
   if(axes&&!preview)mountCurveHover(cv);
 }
@@ -414,7 +316,6 @@ function mountCurveHover(cv){
     const mx=e.clientX-r.left;
     let best=null,bd=1e9;
     for(const p of d.points){
-      if(p.level===null)continue;
       const dd=Math.abs(d.x(p.t)-mx);
       if(dd<bd){bd=dd;best=p;}
     }
@@ -423,7 +324,8 @@ function mountCurveHover(cv){
     const px=d.x(best.t),py=d.y(best.level);
     octx.setLineDash([3,3]);octx.strokeStyle=appearance.colors.sub;octx.lineWidth=1;
     octx.beginPath();octx.moveTo(px,10);octx.lineTo(px,h-24);octx.stroke();octx.setLineDash([]);
-    octx.beginPath();octx.arc(px,py,4,0,Math.PI*2);octx.fillStyle=appearance.colors.text;octx.fill();
+    octx.beginPath();octx.arc(px,py,4.5,0,Math.PI*2);octx.fillStyle=batteryColor(best);octx.fill();
+    octx.lineWidth=2;octx.strokeStyle=appearance.colors.contrast;octx.stroke();
     tip.innerHTML=best.at.replace('T',' ').slice(0,16)+' · <b>'+best.level+'%</b> '+(best.wired?'有线':'无线');
     placeTip(tip,host,cv.offsetLeft+px,cv.offsetTop+py-8);
   };
@@ -772,7 +674,7 @@ async function loadPanels(){
     const thumb=$('curve-thumb');
     const bounds={from_s:Date.parse(h.from)/1000,until_s:Date.parse(h.to)/1000};
     $('curve-sum').textContent=h.stats.min==null?'暂无电量记录':
-      '最低 '+h.stats.min+'% · 最高 '+h.stats.max+'% · 蓝色为无线，橙色为有线';
+      '最低 '+h.stats.min+'% · 最高 '+h.stats.max+'% · 绿色为有线，虚线表示缺少采样';
     const draw=()=>drawCurve(thumb,h.points,true,bounds);
     draw();
     fitOn(thumb,draw);

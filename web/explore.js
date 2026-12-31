@@ -444,10 +444,11 @@ function animateCurve(cv,previous,h,finish){
 
 function mountPeriodCurve(host,h,detail,previous){
   host.insertAdjacentHTML('beforeend','<div class="period-curve"><canvas id="curve-big"></canvas></div>'
-    +'<div class="legend-heat">'+(h.daily
-    ?'<i class="pale"></i>每日最低至最高<i class="blue"></i>末次电量<i class="orange"></i>当天插过线'
-    :'<i class="blue"></i>无线<i class="orange"></i>有线（读数可能偏高）<i class="pale"></i>离线')
-    +(detail?' · 点击图表查看单日详情':'')+'</div>');
+    +'<div class="curve-legend">'+(h.daily
+    ?'<span>每日末次电量</span><span class="range">最低至最高</span><span class="charge">当天插过线</span>'
+    :'<span>无线</span><span class="charge">有线（读数可能偏高）</span>')
+    +'<span class="low">低于 20%</span><span class="gap">缺少采样</span>'
+    +(detail?'<small>点击图表查看单日详情</small>':'')+'</div>');
   const cv=$('curve-big');
   let cancel;
   function draw(){
@@ -479,29 +480,21 @@ function mountPeriodCurve(host,h,detail,previous){
 
 function drawDailyCurve(cv,h,layer){
   const {ctx,w,hh}=layer||fitCanvas(cv,380);
-  const left=42,right=14,top=14,bottom=hh-26;
+  const left=42,right=14,top=26,bottom=hh-26;
   const span=h.until_s-h.from_s;
   const x=t=>left+(t-h.from_s)/span*(w-left-right);
   const y=v=>bottom-v/100*(bottom-top);
   if(!layer)drawCurveGrid(ctx,w,hh,h.from_s,h.until_s);
   const width=Math.max(1,Math.min(8,(w-left-right)/dayCount(h.start,h.end)*0.72));
   const lookup=new Map();
-  let prev=null;
-  for(const d of h.days){
+  const points=h.days.map(d=>{
     lookup.set(d.date,d);
-    const px=x(Date.parse(d.date+'T16:00:00')/1000);
+    const t=Date.parse(d.date+'T16:00:00')/1000;
     ctx.fillStyle=appearance.colors.range;
-    ctx.fillRect(px-width/2,y(d.max),width,Math.max(2,y(d.min)-y(d.max)));
-    if(prev && dayCount(prev.date,d.date)===2){
-      ctx.strokeStyle=appearance.colors.accent;ctx.lineWidth=1.5;
-      ctx.beginPath();ctx.moveTo(prev.x,y(prev.last));ctx.lineTo(px,y(d.last));ctx.stroke();
-    }
-    ctx.fillStyle=appearance.colors.accent;ctx.fillRect(px-1.25,y(d.last)-1.25,2.5,2.5);
-    if(d.wired){
-      ctx.fillStyle=appearance.colors.orange;ctx.fillRect(px-width/2,bottom+4,width,4);
-    }
-    prev={...d,x:px};
-  }
+    ctx.fillRect(x(t)-width/2,y(d.max),width,Math.max(2,y(d.min)-y(d.max)));
+    return {t,level:d.last,min:d.min,plugged:d.wired};
+  });
+  drawBatteryTrace(ctx,points,x,y,span,{daily:true,markers:!layer});
   if(layer)return;
   cv.timeAt=px=>h.from_s+(px-left)/(w-left-right)*span;
   const host=cv.parentElement;

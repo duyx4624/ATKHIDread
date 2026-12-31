@@ -11,7 +11,7 @@ const appearance=(()=>{
     mode=modes.includes(value)?value:'system';
     root.dataset.theme=mode==='system'?(system.matches?'dark':'light'):mode;
     const css=getComputedStyle(root);
-    for(const name of ['accent','orange','sub','line','faint','text','contrast','range','red','rgb']){
+    for(const name of ['accent','orange','sub','line','faint','text','contrast','range','red','rgb','charge','low','gap']){
       colors[name]=css.getPropertyValue('--'+name).trim();
     }
     document.querySelectorAll('.themes button').forEach(b=>{

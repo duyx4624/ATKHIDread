@@ -109,6 +109,7 @@ fn handle(mut request: Request, app: &App) {
             "/explore.js" => asset(include_str!("../web/explore.js"), "text/javascript"),
             "/index.js" => asset(include_str!("../web/index.js"), "text/javascript"),
             "/chart.css" => asset(include_str!("../web/chart.css"), "text/css"),
+            "/curve.js" => asset(include_str!("../web/curve.js"), "text/javascript"),
             "/chart.js" => asset(include_str!("../web/chart.js"), "text/javascript"),
             "/battery" => {
                 let (code, v) = app.battery_json();

@@ -2,6 +2,7 @@
   color-scheme:light;
   --bg:#f6f8fb;--card:#fff;--line:#e3e9f0;--text:#111827;--sub:#596b80;
   --accent:#185fa5;--rgb:24,95,165;--contrast:#fff;--ok:#3b6d11;--bad:#a32d2d;
+  --charge:#09865d;--low:#df532a;--gap:#729bc2;
   --orange:#a65d0c;--faint:#eff3f7;--range:#bdd9f3;--red:#dc4936;
   --hover:#f1f7fd;--meter:#d8ebfe;--heat1:#cbe3fa;--heat2:#8dbfea;--heat3:#488ed0;
 }
@@ -9,6 +10,7 @@
   color-scheme:dark;
   --bg:#101620;--card:#192230;--line:#334256;--text:#e8eef7;--sub:#aec0d5;
   --accent:#85c1ff;--rgb:133,193,255;--contrast:#0d2138;--ok:#a7df98;--bad:#ffaaa4;
+  --charge:#49d59e;--low:#ff9069;--gap:#749bc3;
   --orange:#ffb969;--faint:#263345;--range:#375d85;--red:#ff846f;
   --hover:#24374d;--meter:#2c4b6b;--heat1:#244668;--heat2:#306493;--heat3:#4690cb;
 }

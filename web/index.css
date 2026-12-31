@@ -172,9 +172,14 @@ tr[data-day]:hover .day-link{text-decoration:underline}
 .strip-track{height:14px;background:var(--faint);margin:6px 0;position:relative;border-radius:4px;overflow:hidden}
 .strip-track i{position:absolute;top:0;bottom:0;background:#80b4e8;min-width:2px}
 .strip-labels{display:flex;justify-content:space-between;font-size:10px}
-.legend-heat .blue{background:var(--accent)}
-.legend-heat .orange{background:var(--orange)}
-.legend-heat .pale{background:var(--range)}
+.curve-legend{display:flex;align-items:center;flex-wrap:wrap;gap:6px 18px;color:var(--sub);font-size:12px;margin:10px 0 0 8px}
+.curve-legend span{display:inline-flex;align-items:center;gap:6px}
+.curve-legend span::before{content:'';width:16px;border-top:3px solid var(--accent);border-radius:3px}
+.curve-legend .charge::before{border-color:var(--charge)}
+.curve-legend .low::before{border-color:var(--low)}
+.curve-legend .gap::before{border-top:2px dashed var(--gap)}
+.curve-legend .range::before{border-top:8px solid var(--range)}
+.curve-legend small{margin-left:auto;font-size:11px}
 .calendar-scroll{overflow-x:auto;padding:8px 2px}
 #year-grid{display:grid;align-items:center;min-width:810px;gap:4px;font-size:11px;color:var(--sub);white-space:nowrap}
 #year-grid button,#scale i{display:block;border:none;padding:0;border-radius:3px;aspect-ratio:1}
