@@ -3,16 +3,15 @@
   把旧版 cycles.csv 迁移到新格式，或把某条已归档周期接成"进行中"。
 
   用法（先跑 -DryRun 看要改什么）：
-    pwsh tools\migrate-cycles.ps1 -DryRun
-    pwsh tools\migrate-cycles.ps1 -Mode fill                 # 12 列补 online_s 和 kind，13 列只补 kind
-    pwsh tools\migrate-cycles.ps1 -Mode fill -Recompute      # 连已有 online_s 一起按 sessions.csv 重算
-    pwsh tools\migrate-cycles.ps1 -Mode state                # 仅升级旧版充电快照，先完成 CSV 迁移
-    pwsh tools\migrate-cycles.ps1 -Mode adopt                # 把最后一条**放电**周期接成当前周期
-    pwsh tools\migrate-cycles.ps1 -Mode adopt -CycleId 12    # 指定 id（充电行会被拒绝）
+    pwsh tools\migrate-cycles.ps1 -DataDir .\data -DryRun
+    pwsh tools\migrate-cycles.ps1 -DataDir .\data -Mode fill                 # 12 列补 online_s 和 kind，13 列只补 kind
+    pwsh tools\migrate-cycles.ps1 -DataDir .\data -Mode fill -Recompute      # 连已有 online_s 一起按 sessions.csv 重算
+    pwsh tools\migrate-cycles.ps1 -DataDir .\data -Mode state                # 仅升级旧版充电快照，先完成 CSV 迁移
+    pwsh tools\migrate-cycles.ps1 -DataDir .\data -Mode adopt                # 把最后一条**放电**周期接成当前周期
+    pwsh tools\migrate-cycles.ps1 -DataDir .\data -Mode adopt -CycleId 12    # 指定 id（充电行会被拒绝）
 
   参数：
-    -DataDir <路径>  数据目录。显式传参时只认这个目录，state 可单独迁移没有账本的快照，
-                     不会再去猜别的账本（以前会静默回退，容易改到真实数据）
+    -DataDir <路径>  必填，相对路径以 PowerShell 当前位置为准。state 可单独迁移没有账本的快照。
     -CycleId <n>     adopt 时指定 cycle_id，缺省取最大的放电周期
     -Recompute       fill 时也重算已有的 online_s。仅在确认会话账本完整时使用。
     -ReplaceCurrent  cycle-state.json 里已有进行中周期时，允许 adopt 覆盖它
@@ -41,21 +40,17 @@ $ErrorActionPreference = 'Stop'
 
 function Resolve-DataDir {
     param([string]$Hint)
-    # 显式指定时只认这一个目录：回退到别的账本会把"空目录 / 拼错的路径"
-    # 变成"悄悄改写另一处真实数据"（审查 P1-04）
-    if ($Hint) {
-        $p = [IO.Path]::GetFullPath($Hint)
-        if ($Mode -eq 'state' -and (Test-Path -LiteralPath (Join-Path $p 'cycle-state.json'))) { return $p }
-        if (-not (Test-Path -LiteralPath (Join-Path $p 'cycles.csv'))) {
-            throw "指定的数据目录里没有 cycles.csv：$p`n显式传 -DataDir 时只认该目录，不会回退到其他账本。"
-        }
+    if ([string]::IsNullOrWhiteSpace($Hint)) { throw '请用 -DataDir 指定数据目录' }
+    $item = Get-Item -LiteralPath $Hint -Force
+    if ($item -isnot [IO.DirectoryInfo]) { throw "不是数据目录：$Hint" }
+    $p = $item.FullName
+    if ($Mode -eq 'state' -and (Test-Path -LiteralPath (Join-Path $p 'cycle-state.json') -PathType Leaf)) {
         return $p
     }
-    foreach ($c in @((Join-Path $PSScriptRoot '..\data'), (Join-Path $PSScriptRoot 'data'), 'C:\Apps\myapp\hidread\data')) {
-        $p = [IO.Path]::GetFullPath($c)
-        if (Test-Path (Join-Path $p 'cycles.csv')) { return $p }
+    if (!(Test-Path -LiteralPath (Join-Path $p 'cycles.csv') -PathType Leaf)) {
+        throw "指定的数据目录里没有 cycles.csv：$p"
     }
-    throw '找不到 cycles.csv，请用 -DataDir 指定数据目录'
+    return $p
 }
 
 function Get-OnlineSeconds {

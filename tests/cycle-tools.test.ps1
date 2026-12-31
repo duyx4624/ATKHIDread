@@ -31,7 +31,7 @@ try {
     $raw = "$header`r`n$row`r`n$second`n$charge"
     [IO.File]::WriteAllText($csv,$raw)
     Assert-Rejected { & $tool -DataDir $dir -Force }
-    [IO.File]::WriteAllText("$dir/sessions.csv",'1,x,200,y,600,400,offline')
+    [IO.File]::WriteAllText("$dir/sessions.csv",'1,x,200,y,600,400,no_reply')
     & $tool -DataDir $dir -DryRun
     Assert-Result ([IO.File]::ReadAllText($csv) -ceq $raw) 'preview'
     & $tool -DataDir $dir -Force
@@ -71,6 +71,23 @@ try {
     foreach ($line in $rows) { Assert-Result (($line -split ',').Count -eq 14) 'column count' }
     & $tool -DataDir $dir -Mode adopt -ReplaceCurrent -Force
     Assert-Result ((Get-Content $json -Raw | ConvertFrom-Json).online_s -eq 301) 'adopt online'
+    # PowerShell 的当前位置和进程工作目录各有一份同名账本。
+    $saved = [Environment]::CurrentDirectory
+    foreach ($root in "$dir/shell", "$dir/process") {
+        [void][IO.Directory]::CreateDirectory("$root/data")
+        [IO.File]::WriteAllText("$root/data/cycles.csv", $second)
+    }
+    Push-Location -LiteralPath "$dir/shell"
+    try {
+        [Environment]::CurrentDirectory = "$dir/process"
+        & $tool -DataDir .\data -Mode fill -Force
+        Assert-Result ([IO.File]::ReadAllText("$dir/shell/data/cycles.csv") -ceq "$second,discharge") 'relative directory'
+        Assert-Result ([IO.File]::ReadAllText("$dir/process/data/cycles.csv") -ceq $second) 'wrong ledger changed'
+        Assert-Rejected { & $tool -DryRun }
+    } finally {
+        [Environment]::CurrentDirectory = $saved
+        Pop-Location
+    }
     Write-Host 'cycle tools passed'
 } finally {
     if ((Resolve-Path -LiteralPath $dir).Path -eq $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
