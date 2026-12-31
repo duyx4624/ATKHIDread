@@ -22,6 +22,11 @@ Windows 托盘鼠标电量记录工具（ATK 方案 2.4G 鼠标）
 
 四、数据与升级
   配置文件 config.json 和默认数据目录 data\ 都在 exe 旁。
-  数据目录含采样 CSV、会话和周期账本。backups\ 存最近 6 份账本备份和近 12 个月采样归档。
-  升级时先从托盘退出，再替换 hidread.exe。保留原配置和数据目录。
+  采样和事件存入 records\年\月\，会话和周期账本保留在数据目录顶层。backups\ 存最近 6 份账本备份和近 12 个月采样归档。
+  升级时先从托盘退出，备份配置和数据，再替换 hidread.exe。
+  新版不读取 data 顶层的 history-日期.csv 和 events-日期.csv。如有这些旧文件，
+  首次启动前请在发布包目录打开 PowerShell，执行以下命令（自定义数据目录请替换 .\data）。
+    .\migrate-records.ps1 -DataDir .\data -DryRun
+    .\migrate-records.ps1 -DataDir .\data
+  第一行仅预览，第二行正式移动。遇到同名文件会停止，请先核对，避免覆盖。
   卸载前先关闭「开机自启」，再退出程序，按需留存配置和数据后删除文件。

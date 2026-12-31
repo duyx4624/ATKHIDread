@@ -23,7 +23,7 @@ pub fn run(cfg: &Config, settings: &Config, today: NaiveDate) -> Result<NaiveDat
     let root = cfg.data_dir.join("backups");
     fs::create_dir_all(&root)?;
     let latest = weekly(&root, &cfg.data_dir, settings, today).context("备份账本")?;
-    archive(&root, &cfg.data_dir, today).context("归档采样记录")?;
+    archive(&root, cfg, today).context("归档采样记录")?;
     Ok(latest)
 }
 
@@ -90,12 +90,10 @@ fn history_date(path: &Path) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()
 }
 
-fn archive(root: &Path, data: &Path, today: NaiveDate) -> Result<()> {
+fn archive(root: &Path, cfg: &Config, today: NaiveDate) -> Result<()> {
     let first = today.with_day(1).unwrap() - Months::new(11);
-    for src in fs::read_dir(data)? {
-        let src = src?;
-        let Some(day) = history_date(&src.path()) else { continue };
-        if day < first || day >= today || !src.file_type()?.is_file() {
+    for (day, src) in crate::history::record_files(cfg)? {
+        if day < first || day >= today || src.path() != cfg.history_path(day) {
             continue;
         }
         let dir = root.join(format!("monthly-{}", day.format("%Y-%m")));
@@ -205,14 +203,16 @@ mod tests {
     fn archives_only_closed_days_and_rotates_by_calendar_month() {
         let (cfg, today) = fixture("history");
         for d in ["2025-02-28", "2025-12-31", "2026-01-01"] {
-            fs::write(cfg.history_path(d), "first").unwrap();
+            let path = cfg.history_path(d.parse().unwrap());
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "first").unwrap();
         }
         run(&cfg, &cfg, today).unwrap();
         let root = cfg.data_dir.join("backups");
         assert!(root.join("monthly-2025-02/history-2025-02-28.csv").exists());
         assert!(!root.join("monthly-2026-01").exists());
-        fs::write(cfg.history_path("2026-01-01"), "complete").unwrap();
-        fs::remove_file(cfg.history_path("2025-12-31")).unwrap();
+        fs::write(cfg.history_path("2026-01-01".parse().unwrap()), "complete").unwrap();
+        fs::remove_file(cfg.history_path("2025-12-31".parse().unwrap())).unwrap();
         run(&cfg, &cfg, today + Months::new(1)).unwrap();
         assert!(!root.join("monthly-2025-02").exists());
         assert!(root.join("monthly-2025-12/history-2025-12-31.csv").exists());

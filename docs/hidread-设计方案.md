@@ -36,15 +36,15 @@
 
 | 文件 | 内容 |
 |---|---|
-| `history-YYYY-MM-DD.csv` | 自然日采样。电量或插拔变化、离线断点及基线间隔触发写入，默认基线 300 秒。 |
-| `events-YYYY-MM-DD.csv` | 上线、离线和重启等事件。 |
+| `records/YYYY/MM/history-YYYY-MM-DD.csv` | 自然日采样。电量或插拔变化、离线断点及基线间隔触发写入，默认基线 300 秒。 |
+| `records/YYYY/MM/events-YYYY-MM-DD.csv` | 上线、离线和重启等事件。 |
 | `sessions.csv` | 每段会话的起止、时长和结束原因。 |
 | `cycles.csv` | 周期起止、电量、历时、在线时长和质量。第 14 列 `kind` 区分充放电，旧行缺列时按放电读取。 |
 | `session-state.json`、`cycle-state.json` | 进行中的会话及周期，用于重启恢复。 |
 | `backups/weekly-YYYY-MM-DD/` | 每隔至少 7 天快照一次，保留最近 6 份。包含已有账本、状态文件及不含临时参数覆盖的配置。 |
 | `backups/monthly-YYYY-MM/` | 已结束自然日的采样文件，保留本月及前 11 个月。 |
 
-启动及跨自然日时先备份再清理。备份失败时跳过清理并约一小时后重试。`data_max_mb` 只触发清理数据目录顶层可清理的旧采样和事件 CSV，近期文件受保护，两个累积账本保留，备份目录单独轮换。
+旧版顶层日文件由独立脚本 `tools/migrate-records.ps1` 迁移，程序不自动迁移或回读。启动及跨自然日时先备份再清理。备份失败时跳过清理并约一小时后重试。`data_max_mb` 只触发清理 `records/YYYY/MM/` 下日期与目录一致的旧采样和事件 CSV，近期文件受保护，两个累积账本保留，备份目录单独轮换。
 
 账本追加成功后才清除进行中记录，失败则留待补写。启动时按 ID 对账，已写入账本的记录不会恢复成进行中。CLI 的 `sessions`、`cycles`、`daily` 查询使用只读状态加载。
 

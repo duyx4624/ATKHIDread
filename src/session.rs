@@ -745,7 +745,7 @@ mod tests {
         let next = day.succ_opt().unwrap();
         append_session(&c, 1, at(day, 23, 0), at(next, 5, 0), "no_reply");
         let p = at(next, 3, 45);
-        util::append_line(&c.history_path("2024-03-01"),
+        util::append_line(&c.history_path("2024-03-01".parse().unwrap()),
             &format!("{},{},74,0,online,12", util::rfc3339(p), util::unix(p))).unwrap();
         let s = SessionStore::load(&c);
         let now = at(next, 6, 0);
@@ -786,7 +786,7 @@ mod tests {
         for i in 0..2 {
             let t = at(day + ChronoDuration::days(1), 1, 0) + ChronoDuration::seconds(i * 300);
             util::append_line(
-                &c.history_path("2026-11-21"),
+                &c.history_path("2026-11-21".parse().unwrap()),
                 &format!("{},{},80,1,online,10", util::rfc3339(t), util::unix(t)),
             )
             .unwrap();
@@ -813,7 +813,7 @@ mod tests {
         for i in 0..3 {
             let t = at(day, 10, 0) + ChronoDuration::seconds(i * 300);
             util::append_line(
-                &c.history_path("2026-11-20"),
+                &c.history_path("2026-11-20".parse().unwrap()),
                 &format!("{},{},80,1,online,10", util::rfc3339(t), util::unix(t)),
             )
             .unwrap();
@@ -831,7 +831,7 @@ mod tests {
         for i in 0..3 {
             let t = at(day, 10, 0) + ChronoDuration::seconds(i * 320);
             util::append_line(
-                &c.history_path("2026-11-20"),
+                &c.history_path("2026-11-20".parse().unwrap()),
                 &format!("{},{},80,1,online,10", util::rfc3339(t), util::unix(t)),
             )
             .unwrap();
@@ -1131,7 +1131,7 @@ mod tests {
         let d = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
         for x in [at(d, 3, 58), at(d, 4, 3)] {
             util::append_line(
-                &c.history_path("2026-11-20"),
+                &c.history_path("2026-11-20".parse().unwrap()),
                 &format!("{},{},80,1,online,10", util::rfc3339(x), util::unix(x)),
             ).unwrap();
         }
@@ -1150,7 +1150,7 @@ mod tests {
         let next = day + ChronoDuration::days(1);
         for (t, lv, wired) in [(at(next, 3, 55), 80, 1), (at(next, 4, 0), 75, 0)] {
             util::append_line(
-                &c.history_path("2026-11-21"),
+                &c.history_path("2026-11-21".parse().unwrap()),
                 &format!(
                     "{},{},{},{},online,10",
                     util::rfc3339(t),
@@ -1196,7 +1196,7 @@ mod tests {
         let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
         let d1 = at(day + ChronoDuration::days(1), 4, 0);
         util::append_line(
-            &c.history_path("2026-11-21"),
+            &c.history_path("2026-11-21".parse().unwrap()),
             &format!("{},{},70,1,online,10", util::rfc3339(d1), util::unix(d1)),
         )
         .unwrap();

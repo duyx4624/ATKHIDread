@@ -65,7 +65,7 @@ impl History {
             return Ok(false);
         }
 
-        let date = p.at.format("%Y-%m-%d").to_string();
+        let date = p.at.date_naive();
         let line = format!(
             "{},{},{},{},{},{}",
             util::rfc3339(p.at),
@@ -75,7 +75,7 @@ impl History {
             if p.online { "online" } else { "offline" },
             p.read_ms
         );
-        util::append_line(&cfg.history_path(&date), &line)?;
+        util::append_line(&cfg.history_path(date), &line)?;
 
         self.last_level = p.level;
         self.last_online = Some(p.online);
@@ -187,30 +187,14 @@ impl History {
             return;
         };
 
-        let mut files: Vec<(NaiveDate, std::path::PathBuf, u64)> = Vec::new();
-        let mut total = 0u64;
-
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(meta) = entry.metadata() else { continue };
-            let size = meta.len();
-            total += size;
-
-            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let Some(rest) = name
-                .strip_prefix("history-")
-                .or_else(|| name.strip_prefix("events-"))
-            else {
-                continue;
-            };
-            let Some(date_str) = rest.strip_suffix(".csv") else {
-                continue;
-            };
-            if let Ok(date) = NaiveDate::parse_from_str(date_str, "%Y-%m-%d") {
-                files.push((date, path, size));
-            }
+        let mut total: u64 = entries.flatten().filter_map(|e| e.metadata().ok())
+            .filter(|m| m.is_file()).map(|m| m.len()).sum();
+        let Ok(records) = record_files(cfg) else { return };
+        let mut files = Vec::new();
+        for (date, entry) in records {
+            let Ok(meta) = entry.metadata() else { return };
+            total += meta.len();
+            files.push((date, entry.path(), meta.len()));
         }
 
         let limit = cfg.data_max_mb * 1024 * 1024;
@@ -257,7 +241,7 @@ fn read_day(cfg: &Config, day: NaiveDate) -> Vec<Point> {
 
 /// 主文件缺失时才取月归档，避免将同一天的备份重复计入。
 fn history_file(cfg: &Config, day: NaiveDate) -> PathBuf {
-    let live = cfg.history_path(&day.to_string());
+    let live = cfg.history_path(day);
     if live.try_exists().unwrap_or(true) {
         return live;
     }
@@ -265,9 +249,61 @@ fn history_file(cfg: &Config, day: NaiveDate) -> PathBuf {
         .join(format!("history-{day}.csv"))
 }
 
-fn recorded_dates(cfg: &Config) -> BTreeSet<NaiveDate> {
+/// 只枚举 records/YYYY/MM 下日期与路径一致的日文件，避免误清理用户文件。
+pub(crate) fn record_files(cfg: &Config) -> std::io::Result<Vec<(NaiveDate, std::fs::DirEntry)>> {
+    let root = cfg.data_dir.join("records");
+    let mut files = Vec::new();
+    if !root.try_exists()? {
+        return Ok(files);
+    }
+    if !root.symlink_metadata()?.is_dir() {
+        return Err(std::io::Error::other("records 必须是普通目录"));
+    }
+    let mut dirs = vec![root];
+    for width in [4, 2] {
+        let mut next = Vec::new();
+        for dir in dirs {
+            for item in std::fs::read_dir(dir)? {
+                let entry = item?;
+                let name = entry.file_name();
+                let bytes = name.as_encoded_bytes();
+                if bytes.len() == width && bytes.iter().all(u8::is_ascii_digit)
+                    && entry.file_type()?.is_dir()
+                {
+                    next.push(entry.path());
+                }
+            }
+        }
+        dirs = next;
+    }
+    for dir in dirs {
+        for item in std::fs::read_dir(dir)? {
+            let entry = item?;
+            let name = entry.file_name();
+            let Some((kind, date)) = name.to_str().and_then(|n| n.strip_suffix(".csv"))
+                .and_then(|n| n.split_once('-')) else { continue };
+            let Ok(day) = date.parse::<NaiveDate>() else { continue };
+            let expected = match kind {
+                "history" => cfg.history_path(day),
+                "events" => cfg.events_path(day),
+                _ => continue,
+            };
+            if entry.path() == expected && entry.file_type()?.is_file() {
+                files.push((day, entry));
+            }
+        }
+    }
+    Ok(files)
+}
+
+fn recorded_dates(cfg: &Config) -> Result<BTreeSet<NaiveDate>> {
     let mut dates = BTreeSet::new();
-    let mut dirs = vec![cfg.data_dir.clone()];
+    for (day, entry) in record_files(cfg)? {
+        if entry.path() == cfg.history_path(day) {
+            dates.insert(day);
+        }
+    }
+    let mut dirs = Vec::new();
     if let Ok(entries) = std::fs::read_dir(cfg.data_dir.join("backups")) {
         for e in entries.flatten() {
             if e.file_name().to_string_lossy().starts_with("monthly-") {
@@ -283,7 +319,7 @@ fn recorded_dates(cfg: &Config) -> BTreeSet<NaiveDate> {
             }
         }
     }
-    dates
+    Ok(dates)
 }
 
 #[derive(Default)]
@@ -302,7 +338,7 @@ pub fn period(cfg: &Config, start: Option<NaiveDate>, end: NaiveDate, max: usize
         Some(d) if (end - d).num_days() < 90 => {
             (0..=(end - d).num_days() + 1).map(|i| d + ChronoDuration::days(i)).collect()
         }
-        _ => recorded_dates(cfg),
+        _ => recorded_dates(cfg)?,
     };
     let start = start.unwrap_or_else(|| {
         // 最早的采样若在凌晨，归入上一个业务日；空文件不决定图的起点。
@@ -333,7 +369,7 @@ pub fn cycle(cfg: &Config, id: u64, max: usize) -> Option<Value> {
     let date = |ts| DateTime::from_timestamp(ts, 0).map(|t| t.with_timezone(&Local).date_naive());
     let first = date(from)?;
     let last = date(end)?;
-    let dates = recorded_dates(cfg);
+    let dates = recorded_dates(cfg).ok()?;
     // 失联结束时 end 是最后一次成功观测，应保留该点。
     let until = if row[10] == "unknown_end" { end + 1 } else { end };
     let mut data = summarize(cfg, dates.range(first..=last).copied(), from, until, max, false);
@@ -413,6 +449,34 @@ mod tests {
     }
 
     #[test]
+    fn records_cross_year_and_purge_only_matching_daily_files() {
+        let mut c = cfg("records");
+        let mut h = History::new();
+        for (year, month, day) in [(2023, 12, 31), (2024, 1, 1)] {
+            let at = Local.with_ymd_and_hms(year, month, day, 12, 0, 0).unwrap();
+            h.record(&c, point(at, 70, false), true).unwrap();
+            util::append_line(&c.events_path(at.date_naive()), "event").unwrap();
+        }
+        let dec = c.data_dir.join("records/2023/12/history-2023-12-31.csv");
+        let jan = c.data_dir.join("records/2024/01/events-2024-01-01.csv");
+        assert!(dec.is_file() && jan.is_file());
+        let flat = c.data_dir.join("history-2023-12-30.csv");
+        let misplaced = jan.with_file_name("events-2023-12-31.csv");
+        std::fs::copy(&dec, &flat).unwrap();
+        std::fs::copy(&jan, &misplaced).unwrap();
+        assert_eq!(record_files(&c).unwrap().len(), 4);
+        assert_eq!(recorded_dates(&c).unwrap().len(), 2);
+        assert_eq!(period(&c, None, t(9, 0).date_naive(), 100).unwrap()["samples"], 2);
+        let recent = c.events_path(Local::now().date_naive());
+        util::append_line(&recent, "new").unwrap();
+        c.data_max_mb = 0;
+        History::purge(&c);
+        assert!(!dec.exists() && !jan.exists());
+        assert!(flat.exists() && misplaced.exists() && recent.exists());
+        std::fs::remove_dir_all(c.data_dir).unwrap();
+    }
+
+    #[test]
     fn cycle_curve_uses_exact_edges_and_archived_points() {
         let cfg = cfg("cycle-edges");
         let mut store = History::new();
@@ -421,7 +485,7 @@ mod tests {
         }
         let dir = cfg.data_dir.join("backups/monthly-2026-11");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::rename(cfg.history_path("2026-11-29"), dir.join("history-2026-11-29.csv")).unwrap();
+        std::fs::rename(cfg.history_path("2026-11-29".parse().unwrap()), dir.join("history-2026-11-29.csv")).unwrap();
         for (id, quality) in [(1, "partial"), (2, "unknown_end")] {
             util::append_line(&cfg.cycles_path(), &format!(
                 "{id},x,{},80,x,{},73,120,0,0,{quality},test,60,discharge",
@@ -443,7 +507,7 @@ mod tests {
         for (at, level) in [(t(3, 59), 40), (t(4, 0), 30), (t(16, 0), 65)] {
             h.record(&c, point(at, level, level == 65), true).unwrap();
         }
-        let path = c.history_path("2026-11-29");
+        let path = c.history_path("2026-11-29".parse().unwrap());
         let dir = c.data_dir.join("backups/monthly-2026-11");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::rename(&path, dir.join("history-2026-11-29.csv")).unwrap();
@@ -506,7 +570,7 @@ mod tests {
             "插拔状态变化不能因为电量和链路没变就被丢掉"
         );
 
-        let rows = util::read_rows(&c.history_path("2026-11-29"));
+        let rows = util::read_rows(&c.history_path("2026-11-29".parse().unwrap()));
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1][3], "0", "最后一行应已翻成无线");
     }

@@ -92,7 +92,7 @@ Write-Host "防抖 ${debounceMin} min · 基线 ${historyInterval} s" -Foregroun
 # ---------- 读采样点 ----------
 # history-*.csv 没有表头（和 cycles.csv 一样是裸行），逐行切分更稳
 $points = New-Object System.Collections.Generic.List[object]
-foreach ($f in Get-ChildItem -Path $dir -Filter 'history-*.csv' | Sort-Object Name) {
+foreach ($f in Get-ChildItem -Path (Join-Path $dir 'records/????/??/history-*.csv') -File | Sort-Object Name) {
     foreach ($line in [IO.File]::ReadAllLines($f.FullName, [Text.Encoding]::UTF8)) {
         if (-not $line.Trim()) { continue }
         $c = $line -split ','

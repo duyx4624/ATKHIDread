@@ -467,7 +467,7 @@ impl App {
             kind,
             detail
         );
-        let path = self.cfg.events_path(&now.format("%Y-%m-%d").to_string());
+        let path = self.cfg.events_path(now.date_naive());
         if let Err(e) = util::append_line(&path, &line) {
             eprintln!("事件写入失败：{e:#}");
         }

@@ -441,13 +441,17 @@ impl Config {
         }
     }
 
-    /// 历史 CSV 的路径。
-    pub fn history_path(&self, date: &str) -> PathBuf {
-        self.data_dir.join(format!("history-{date}.csv"))
+    /// 采样和事件按本地自然日分目录。
+    fn record_dir(&self, day: chrono::NaiveDate) -> PathBuf {
+        self.data_dir.join("records").join(day.format("%Y/%m").to_string())
     }
 
-    pub fn events_path(&self, date: &str) -> PathBuf {
-        self.data_dir.join(format!("events-{date}.csv"))
+    pub fn history_path(&self, day: chrono::NaiveDate) -> PathBuf {
+        self.record_dir(day).join(format!("history-{day}.csv"))
+    }
+
+    pub fn events_path(&self, day: chrono::NaiveDate) -> PathBuf {
+        self.record_dir(day).join(format!("events-{day}.csv"))
     }
 
     pub fn sessions_path(&self) -> PathBuf {

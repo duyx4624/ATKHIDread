@@ -636,7 +636,7 @@ fn events_json(cfg: &Config, days: i64) -> Value {
 
     for offset in (0..days.max(1)).rev() {
         let date = today - chrono::Duration::days(offset);
-        let path = cfg.events_path(&date.format("%Y-%m-%d").to_string());
+        let path = cfg.events_path(date);
         for row in util::read_rows(&path) {
             if row.len() < 4 || row[0] == "ts" {
                 continue;
