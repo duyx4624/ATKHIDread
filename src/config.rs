@@ -683,6 +683,10 @@ pub fn config_path() -> Option<PathBuf> {
         .and_then(|p| p.parent().map(|d| d.join("config.json")))
 }
 
+fn parse_config_file(text: &str) -> serde_json::Result<Value> {
+    serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(text))
+}
+
 fn read_config_file() -> Option<Value> {
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
@@ -694,7 +698,7 @@ fn read_config_file() -> Option<Value> {
 
     for p in candidates {
         if let Ok(text) = std::fs::read_to_string(&p) {
-            match serde_json::from_str::<Value>(&text) {
+            match parse_config_file(&text) {
                 Ok(v) => return Some(v),
                 Err(e) => eprintln!("警告：{} 解析失败（{e}），已忽略", p.display()),
             }
@@ -775,6 +779,15 @@ hidread —— ATK 2.4G 鼠标电量桥接服务
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_accepts_one_leading_utf8_bom() {
+        let text = r#"{"port":8740,"data_dir":"test-data"}"#;
+        let with_bom = format!("\u{feff}{text}");
+        assert_eq!(parse_config_file(&with_bom).unwrap(), parse_config_file(text).unwrap());
+        assert!(parse_config_file(&format!("\u{feff}{with_bom}")).is_err());
+        assert!(parse_config_file("\u{feff}{").is_err());
+    }
 
     #[test]
     fn tray_styles_round_trip_and_reject_unknown_values() {

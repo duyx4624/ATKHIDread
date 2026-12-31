@@ -8,8 +8,8 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference    = 'SilentlyContinue'
 Set-Location (Join-Path $PSScriptRoot '..')
 
-Write-Host '==> cargo build --release' -ForegroundColor Cyan
-cargo build --release
+Write-Host '==> cargo build --release --locked' -ForegroundColor Cyan
+cargo build --release --locked
 if ($LASTEXITCODE -ne 0) { throw '构建失败，已中止' }
 
 $ver = (Select-String -Path 'Cargo.toml' -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
