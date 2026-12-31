@@ -46,9 +46,24 @@ function refreshOfflineHint(){
   if(k==='tick_s'||k==='sleep_s'||k==='offline_after_fails')refreshOfflineHint();
 }));
 let insights, batteryStatus;
+function renderRuntimeShare(hours){
+  const cycle=batteryStatus?.cycle;
+  const used=cycle?.online_s;
+  const valid=Number.isFinite(used)&&used>=0&&!cycle.pending&&!batteryStatus.charge;
+  const total=valid&&Number.isFinite(hours)?hours+used/3600:0;
+  const share=total>0?hours/total:null;
+  $('runtime-used').textContent=valid?'本轮已在线 '+(used/3600).toFixed(1)+' 小时':'';
+  $('runtime-share').textContent=share==null?'—':Math.round(share*100)+'%';
+  const water=$('runtime-water');
+  water.style.transform='translateY('+(100-(share??0)*100)+'%)';
+  water.classList.toggle('active',share>0);
+}
 function renderEstimate(){
   const info=insights, b=batteryStatus;
   const left=$('remaining'), detail=$('estimate-detail'), rate=$('drain-rate');
+  const ready=b&&!b.stale&&b.link?.state==='online'&&b.battery?.level!=null;
+  const hours=info?.full_h&&ready&&!b.battery.wired?info.full_h*b.battery.level/100:null;
+  renderRuntimeShare(hours);
   detail.textContent=rate.textContent='';
   if(!info){
     left.textContent=info===null?'周期记录读取失败':'计算中…';
@@ -59,13 +74,12 @@ function renderEstimate(){
     detail.textContent='每次无线使用至少 1 小时，电量下降至少 20 个百分点。';
     return;
   }
-  rate.textContent='折算满电 '+info.full_h.toFixed(1)+' 小时 · 每小时耗电 '+(100/info.full_h).toFixed(2)+'%';
-  if(!b || b.stale || b.link?.state!=='online' || b.battery?.level==null){
+  rate.textContent='折算满电 '+info.full_h.toFixed(1)+' 小时 · '+(100/info.full_h).toFixed(2)+'% / 小时';
+  if(!ready){
     left.textContent='等待最新无线读数';
   }else if(b.battery.wired){
     left.textContent='拔线后估算';
   }else{
-    const hours=info.full_h*b.battery.level/100;
     left.textContent='约 '+hours.toFixed(1)+' 小时';
     detail.textContent=info.daily_h
       ? '按日均 '+info.daily_h.toFixed(1)+' 小时，约可用 '+(hours/info.daily_h).toFixed(1)+' 天'
@@ -78,6 +92,9 @@ function renderInsights(info){
   $('sample-count').textContent=info?info.samples+' 个有效周期':'';
   const trend=info?.trend;
   $('health-bars').hidden=!trend;
+  $('health-title').textContent=trend?'电池健康趋势 · 折算满电在线时长':'电池健康趋势';
+  $('health-progress').hidden=!info||!!trend;
+  document.querySelectorAll('.segments i').forEach((el,i)=>el.classList.toggle('done',i<info?.samples));
   if(!trend){
     $('health-change').textContent=info?'还需 '+(6-info.samples)+' 个有效周期':'暂无数据';
     return;
@@ -787,7 +804,7 @@ loadConfig().catch(e=>toast('读取配置失败：'+e,true));
 loadStatus();
 setInterval(loadStatus,5000);
 
-// 设置说明统一移到页面顶层，避开折叠面板的裁剪。
+// 说明统一移到页面顶层，避开卡片和折叠面板的裁剪。
 function installHelp(){
   let active=null, pinned=false, timer;
   function hide(){
@@ -804,12 +821,17 @@ function installHelp(){
     active={button,tip};
     const r=button.getBoundingClientRect();
     tip.hidden=false;
-    const left=Math.min(innerWidth-tip.offsetWidth-12,r.left+r.width/2-tip.offsetWidth/2);
+    const estimate=tip.id==='estimate-tip';
+    if(estimate)tip.style.maxHeight=Math.max(0,Math.max(r.top,innerHeight-r.bottom)-20)+'px';
+    const anchor=estimate?r.left:r.left+(r.width-tip.offsetWidth)/2;
+    const left=Math.min(innerWidth-tip.offsetWidth-12,anchor);
     tip.style.left=Math.max(12,left)+'px';
     const above=r.top-tip.offsetHeight-8;
-    tip.style.top=(above>=8?above:r.bottom+8)+'px';
+    const below=r.bottom+8;
+    const top=above>=8||r.top>innerHeight-r.bottom?above:below;
+    tip.style.top=Math.max(8,Math.min(top,innerHeight-tip.offsetHeight-8))+'px';
   }
-  document.querySelectorAll('.help').forEach(button=>{
+  document.querySelectorAll('.help,.estimate-help').forEach(button=>{
     const tip=$(button.getAttribute('aria-describedby'));
     document.body.append(tip);
     button.onpointerenter=e=>{
@@ -821,7 +843,7 @@ function installHelp(){
     tip.onpointerenter=()=>clearTimeout(timer);
     tip.onpointerleave=leave;
     button.onfocus=()=>{if(button.matches(':focus-visible'))show(button,tip)};
-    button.onblur=()=>{if(active?.button===button)hide()};
+    button.onblur=()=>{if(active?.button===button&&!tip.matches(':hover'))hide()};
     button.onclick=()=>{
       if(active?.button===button&&pinned){hide();return;}
       show(button,tip);
@@ -832,7 +854,7 @@ function installHelp(){
     if(active&&!active.button.contains(e.target)&&!active.tip.contains(e.target))hide();
   });
   document.addEventListener('keydown',e=>{if(e.key==='Escape')hide()});
-  window.addEventListener('scroll',hide,true);
+  window.addEventListener('scroll',e=>{if(e.target!==active?.tip)hide()},true);
   window.addEventListener('resize',hide);
 }
 installHelp();
