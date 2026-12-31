@@ -10,6 +10,11 @@ function shiftDay(key,n){
 function businessKey(d){
   return shiftDay(dayKey(d),d.getHours()<4?-1:0);
 }
+function weekAverage(w){
+  // 使用 /week 同次观测的业务日，计入已开始但没有使用的日期。
+  const elapsed=w.days.filter(d=>d.date<=w.today).length;
+  return elapsed?w.total_s/elapsed:0;
+}
 function dayCount(a,b){
   return 1+(Date.parse(b)-Date.parse(a))/86400000;
 }
@@ -248,8 +253,7 @@ function openExplorer(kind,range,selectedDate){
         cleanup=mountPeriodCurve(plot,h,single?null:detail,oldCurve?.curveView);
       }else{
         const active=w.days.filter(d=>d.total_s>0).length;
-        const elapsed=w.days.filter(d=>d.date<=today).length;
-        info.textContent=start+' 至 '+end+' · 合计 '+fmtDur(w.total_s)+' · 日均 '+fmtDur(w.total_s/Math.max(1,elapsed))+' · 使用 '+active+' 天';
+        info.textContent=start+' 至 '+end+' · 合计 '+fmtDur(w.total_s)+' · 日均 '+fmtDur(weekAverage(w))+' · 使用 '+active+' 天';
         if(mode==='year')drawCalendar(plot,w,detail);
         else{
           cleanup=mountPeriodWeek(plot,w,full,detail,previousWeek);

@@ -1,5 +1,6 @@
 //! 配置：CLI > 环境变量 `HIDREAD_*` > `config.json` > 内置默认。
 
+use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -45,6 +46,9 @@ pub enum TrayStyle {
 pub struct Config {
     pub bind: String,
     pub port: u16,
+    // 重启继承启动参数和环境。即使覆盖值与原文件相同，保存时也要保留其优先级。
+    bind_overridden: bool,
+    port_overridden: bool,
     pub tick_s: u64,
     pub offline_after_fails: u32,
     /// 鼠标驱动里的休眠档位（秒）。判离线时会放宽到该时长 + 2 个节拍。
@@ -75,6 +79,8 @@ impl Default for Config {
         Self {
             bind: "127.0.0.1".into(),
             port: 8731,
+            bind_overridden: false,
+            port_overridden: false,
             tick_s: 60,
             offline_after_fails: 2,
             sleep_s: 60,
@@ -115,7 +121,7 @@ impl Config {
                 cfg.data_dir = dir.join(&cfg.data_dir);
             }
         }
-        cfg.data_dir = resolve_data_dir(&cfg.data_dir);
+
         // 统一成绝对路径：自启注册、日志位置都依赖它
         cfg.data_dir = std::path::absolute(&cfg.data_dir).unwrap_or(cfg.data_dir);
 
@@ -129,6 +135,19 @@ impl Config {
                 log
             });
         }
+        Ok(cfg)
+    }
+
+    pub fn load_for_service(args: &[String]) -> Result<Self> {
+        let mut cfg = Self::load(args)?;
+        cfg.data_dir = std::path::absolute(resolve_data_dir(&cfg.data_dir))?;
+        Ok(cfg)
+    }
+
+    pub fn load_readonly(args: &[String]) -> Result<Self> {
+        let cfg = Self::load(args)?;
+        std::fs::read_dir(&cfg.data_dir)
+            .with_context(|| format!("无法读取数据目录：{}", cfg.data_dir.display()))?;
         Ok(cfg)
     }
 
@@ -220,11 +239,17 @@ impl Config {
         }
     }
 
+    fn apply_env_port(&mut self, value: &str) {
+        // 端口 0 会让每次重启都随机选端口，按无效环境值处理。
+        if let Ok(n @ 1..=u16::MAX) = value.parse::<u16>() {
+            self.port = n;
+            self.port_overridden = true;
+        }
+    }
+
     fn apply_env(&mut self) {
         if let Ok(v) = std::env::var("HIDREAD_PORT") {
-            if let Ok(n) = v.parse() {
-                self.port = n;
-            }
+            self.apply_env_port(&v);
         }
         if let Ok(v) = std::env::var("HIDREAD_TICK") {
             if let Ok(n) = v.parse::<u64>() {
@@ -259,8 +284,12 @@ impl Config {
                 "--port" => {
                     let n = take(val)?.parse::<u64>().context("--port 需要数字")?;
                     self.port = clamp_to(n, limits::PORT) as u16;
+                    self.port_overridden = true;
                 }
-                "--bind" => self.bind = take(val)?,
+                "--bind" => {
+                    self.bind = take(val)?;
+                    self.bind_overridden = true;
+                }
                 "--tick" => self.tick_s = clamp_to(take(val)?.parse::<u64>()?, limits::TICK_S),
                 "--sleep" => self.sleep_s = clamp_to(take(val)?.parse::<u64>()?, limits::SLEEP_S),
                 "--data-dir" => {
@@ -384,7 +413,9 @@ impl Config {
             }
         }
         if let Some(x) = obj.get("log_file") {
-            if !x.is_null() && !x.is_string() {
+            if let Some(path) = x.as_str() {
+                check_log_path(Path::new(path))?;
+            } else if !x.is_null() {
                 anyhow::bail!("log_file 必须是字符串或 null");
             }
         }
@@ -513,11 +544,11 @@ impl Config {
         Ok(path)
     }
 
-    /// 保存前校验（作用于已经 apply 过的配置）。
+    /// 校验待保存的文件配置，并返回重启后实际变更的访问地址。
     ///
     /// 区间与 `check_raw` 共用 `limits`：两套范围曾经不一致（网页限 3600 秒、
     /// CLI 不限上限），同一条配置从命令行能进、从网页进不去（审查 P2-13）。
-    pub fn validate(&self, current_port: u16) -> Result<()> {
+    pub fn validate(&self, current: &Config) -> Result<Option<String>> {
         let check = |n: u64, label: &str, (lo, hi): (u64, u64)| -> Result<()> {
             if n < lo || n > hi {
                 anyhow::bail!("{label}应在 {lo}–{hi} 之间（收到 {n}）");
@@ -565,21 +596,39 @@ impl Config {
         )?;
         check(self.retries as u64, "重试次数", limits::RETRIES)?;
 
-        if self.bind.trim_matches(|c| c == '[' || c == ']').parse::<std::net::IpAddr>().is_err() {
-            anyhow::bail!("监听地址不是合法的 IP（例如 127.0.0.1）");
-        }
-        if self.port != current_port {
-            // 只有端口真的变了才试绑，避免把当前监听中的端口当成占用
-            if let Ok(addr) = self.socket_addr().parse::<std::net::SocketAddr>() {
-                if std::net::TcpListener::bind(addr).is_err() {
-                    anyhow::bail!("端口 {} 已被占用", self.port);
-                }
-            }
-        }
         if self.pids.is_empty() {
             anyhow::bail!("至少需要一个 PID");
         }
-        Ok(())
+
+        // 只对监听地址应用启动覆盖，避免把命令行参数写回配置文件。
+        let mut addr: SocketAddr = self.socket_addr().parse()
+            .context("监听地址不是合法的 IP（例如 127.0.0.1）")?;
+        if current.port_overridden {
+            addr.set_port(current.port);
+        }
+        if current.bind_overridden && addr.port() == current.port {
+            return Ok(None);
+        }
+        let old: SocketAddr = current.socket_addr().parse()
+            .context("当前监听地址不是合法的 IP")?;
+        if current.bind_overridden {
+            addr.set_ip(old.ip());
+        }
+        if addr == old {
+            return Ok(None);
+        }
+        // 同端口与旧通配监听重叠时，只试绑 IP，避免把本进程当成其他占用者。
+        let overlap = addr.port() == old.port() && addr.is_ipv4() == old.is_ipv4()
+            && (addr.ip().is_unspecified() || old.ip().is_unspecified());
+        let probe = if overlap { SocketAddr::new(addr.ip(), 0) } else { addr };
+        TcpListener::bind(probe).map_err(|e| anyhow::anyhow!("无法监听 {addr}：{e}"))?;
+
+        let host = match addr.ip() {
+            IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            ip => ip,
+        };
+        Ok(Some(format!("http://{}/", SocketAddr::new(host, addr.port()))))
     }
 }
 
@@ -602,6 +651,26 @@ fn num_range(v: Option<&Value>, key: &str, label: &str, (lo, hi): (u64, u64)) ->
     if let Some(n) = num_field(v, key)? {
         if n < lo || n > hi {
             anyhow::bail!("{label}应在 {lo}–{hi} 之间（收到 {n}）");
+        }
+    }
+    Ok(())
+}
+
+/// 只保留程序已使用的文件名，包括备份中的同名文件和原子写入的临时文件。
+/// 不依赖目录拼写，未创建的相对路径、不同大小写和 .. 也能检查。
+pub fn check_log_path(path: &Path) -> Result<()> {
+    path.file_name().context("日志路径缺少文件名")?;
+    // 也检查父目录，防止 create_dir_all 把尚未生成的账本创建成目录。
+    for part in path.ancestors().filter_map(Path::file_name) {
+        let name = part.to_string_lossy().trim_end_matches([' ', '.']).to_ascii_lowercase();
+        let name = name.strip_suffix(".tmp").unwrap_or(&name);
+        let daily = name.strip_suffix(".csv")
+            .and_then(|s| s.strip_prefix("history-").or_else(|| s.strip_prefix("events-")))
+            .is_some_and(|date| date.parse::<chrono::NaiveDate>().is_ok());
+        if daily || matches!(name, "sessions.csv" | "cycles.csv" | "session-state.json"
+            | "cycle-state.json" | "config.json" | "config.json.rb" | ".hidread-backup")
+        {
+            anyhow::bail!("日志路径与数据或配置文件冲突：{}", path.display());
         }
     }
     Ok(())
@@ -667,9 +736,10 @@ fn is_writable(dir: &Path) -> bool {
     if std::fs::create_dir_all(dir).is_err() {
         return false;
     }
-    let probe = dir.join(".write_probe");
-    match std::fs::write(&probe, b"1") {
-        Ok(()) => {
+    let probe = dir.join(format!(".write_probe.{}", std::process::id()));
+    match std::fs::File::create_new(&probe) {
+        Ok(file) => {
+            drop(file);
             let _ = std::fs::remove_file(&probe);
             true
         }
@@ -722,6 +792,82 @@ mod tests {
             c.apply_json(&v);
             assert_eq!(c.tray_style, TrayStyle::Flat);
         }
+    }
+
+    #[test]
+    fn same_port_rejects_unassigned_ip() {
+        let current = Config::default();
+        let mut next = current.clone();
+        next.bind = "192.0.2.120".into();
+        assert!(next.validate(&current).unwrap_err().to_string().contains("192.0.2.120"));
+        let mut wildcard = current.clone();
+        wildcard.bind = "0.0.0.0".into();
+        assert!(next.validate(&wildcard).is_err());
+    }
+
+    #[test]
+    fn style_change_keeps_overridden_port() {
+        let mut next = Config::default();
+        let mut current = next.clone();
+        current.apply_env_port("0");
+        assert_eq!(current.port, 8731);
+        assert!(!current.port_overridden);
+        current.apply_env_port("8741");
+        current.apply_args(&["--port".into(), "8740".into()]).unwrap();
+        next.tray_style = TrayStyle::Outline;
+        assert_eq!(current.port, 8740);
+        assert_eq!(next.validate(&current).unwrap(), None);
+        assert_eq!(next.to_json()["port"], 8731);
+    }
+
+    #[test]
+    fn explicit_overrides_survive_file_changes_even_when_original_values_match() {
+        let mut current = Config::default();
+        current.apply_env_port("8731");
+        current.apply_args(&["--bind".into(), "127.0.0.1".into()]).unwrap();
+        let mut next = Config::default();
+        next.apply_json(&serde_json::json!({"bind":"192.0.2.120","port":8740}));
+        assert_eq!(next.validate(&current).unwrap(), None);
+        assert_eq!(next.socket_addr(), "192.0.2.120:8740");
+    }
+
+    #[test]
+    fn restart_checks_occupied_port_and_reports_actual_destination() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut next = Config::default();
+        next.port = listener.local_addr().unwrap().port();
+        let mut current = Config::default();
+        current.port = if next.port == 8731 { 8732 } else { 8731 };
+        assert!(next.validate(&current).is_err());
+        assert_eq!(next.validate(&next).unwrap(), None);
+        let mut wildcard = next.clone();
+        wildcard.bind = "0.0.0.0".into();
+        let expected = Some(format!("http://127.0.0.1:{}/", next.port));
+        assert_eq!(next.validate(&wildcard).unwrap(), expected);
+        drop(listener);
+        current.apply_args(&["--bind".into(), "127.0.0.1".into()]).unwrap();
+        next.bind = "192.0.2.120".into();
+        assert_eq!(next.validate(&current).unwrap(), expected);
+    }
+
+    #[test]
+    fn recovery_query_preserves_directory() {
+        let dir = std::env::temp_dir().join(format!("hidread-query-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let args = ["--data-dir".into(), dir.display().to_string()];
+        let probe = dir.join(".write_probe");
+        std::fs::write(&probe, "keep").unwrap();
+        assert_eq!(Config::load_readonly(&args).unwrap().data_dir, dir);
+        assert_eq!(std::fs::read_to_string(&probe).unwrap(), "keep");
+        assert!(is_writable(&dir));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let collision = dir.join(format!(".write_probe.{}", std::process::id()));
+        std::fs::write(&collision, "owned").unwrap();
+        assert!(!is_writable(&dir));
+        assert_eq!(std::fs::read_to_string(&collision).unwrap(), "owned");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(Config::load_readonly(&args).is_err());
+        assert!(!dir.exists());
     }
 
     #[test]

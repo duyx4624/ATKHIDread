@@ -125,13 +125,9 @@ fn handle(mut request: Request, app: &App) {
                 }
             }
             "/raw" => json_resp(200, &app.raw_json()),
-            "/session" => json_resp(200, &app.session_json()),
+            "/session" => json_resp(200, &app.session_json(Local::now())),
             "/sessions" => {
-                let day = q
-                    .get("day")
-                    .cloned()
-                    .unwrap_or_else(|| Local::now().format("%Y-%m-%d").to_string());
-                json_resp(200, &app.sessions_json(&day))
+                json_resp(200, &app.sessions_json(q.get("day").map(String::as_str), Local::now()))
             }
             "/daily" | "/daily.csv" => {
                 let start = match q.get("start") {
@@ -142,7 +138,7 @@ fn handle(mut request: Request, app: &App) {
                     None => None,
                 };
                 let days = int_param(&q, "days", 14, 1, 366);
-                let data = app.daily_json(start, days);
+                let data = app.daily_json(start, days, Local::now());
                 if route == "/daily.csv" {
                     csv_resp(daily_csv(&data), "hidread-daily.csv")
                 } else {
@@ -200,7 +196,7 @@ fn handle(mut request: Request, app: &App) {
             "/api/config" => json_resp(200, &config_json(app)),
             "/usage" => {
                 let days = int_param(&q, "days", 14, 1, 90);
-                json_resp(200, &app.usage_json(days))
+                json_resp(200, &app.usage_json(days, Local::now()))
             }
             "/week" => {
                 let start = q.get("start").map(String::as_str);
@@ -208,7 +204,7 @@ fn handle(mut request: Request, app: &App) {
                     return respond_bad_date(request);
                 }
                 let days = int_param(&q, "days", 7, 1, 366);
-                json_resp(200, &app.week_json(start, days))
+                json_resp(200, &app.week_json(start, days, Local::now()))
             }
             "/chart" => {
                 let hours = int_param(&q, "hours", 24, 1, 24 * 30);
@@ -301,11 +297,40 @@ fn remote_is_local(req: &Request) -> bool {
 
 fn config_json(app: &App) -> Value {
     let mut v = app.settings.to_json();
-    // 自启不在 config.json 里，实时读注册表
-    v["autostart"] = json!(autostart::status().map(|s| s.is_some()).unwrap_or(false));
     // 文件里可能是相对路径，这里给出实际生效的绝对路径
     v["data_dir_effective"] = json!(app.cfg.data_dir.display().to_string());
+    with_autostart(v, autostart::status(), None)
+}
+
+fn with_autostart(mut v: Value, current: Result<Option<String>>, updated: Option<bool>) -> Value {
+    match current {
+        Ok(cmd) => v["autostart"] = json!(updated.unwrap_or(cmd.is_some())),
+        Err(e) => {
+            v["autostart"] = Value::Null;
+            v["autostart_error"] = json!(format!("读取开机自启失败：{e:#}"));
+        }
+    }
     v
+}
+
+/// None 表示无需写注册表。状态不可读时只允许保存未指定自启的普通设置。
+fn autostart_update(
+    current: &Result<Option<String>>, requested: Option<bool>, config_changed: bool,
+) -> Result<Option<bool>> {
+    let cmd = match current {
+        Ok(cmd) => cmd.as_deref(),
+        Err(_) if requested.is_none() => return Ok(None),
+        Err(e) => return Err(anyhow!("读取开机自启失败：{e:#}")),
+    };
+    let want = requested.unwrap_or(cmd.is_some());
+    if want != cmd.is_some() {
+        return Ok(Some(want));
+    }
+    // 保存普通设置时仍沿用旧约定，必要时更新已启用的旧版自启命令。
+    if want && config_changed && cmd != Some(autostart::command()?.as_str()) {
+        return Ok(Some(true));
+    }
+    Ok(None)
 }
 
 /// 保存与重启是一个受控事务：同一时刻只允许一个保存在跑。
@@ -328,9 +353,10 @@ fn save_config(app: &App, body: &str) -> Body {
     let mut next = app.settings.clone();
     next.apply_json(&v);
 
-    if let Err(e) = next.validate(app.cfg.port) {
-        return json_resp(400, &json!({"ok": false, "error": format!("{e}")}));
-    }
+    let next_url = match next.validate(&app.cfg) {
+        Ok(url) => url,
+        Err(e) => return json_resp(400, &json!({"ok": false, "error": format!("{e}")})),
+    };
 
     // 以上都是只读校验；下面开始动副作用，全程持锁
     let Ok(_guard) = SAVE_LOCK.lock() else {
@@ -345,45 +371,43 @@ fn save_config(app: &App, body: &str) -> Body {
             &json!({"ok": false, "error": "服务正在重启，请等页面提示已生效后再保存"}),
         );
     }
-    // 副作用开始前先竖牌子：并发的第二个保存会拿到 503，而不是各排一次重启
-    crate::SHUTTING_DOWN.store(true, Ordering::SeqCst);
-
-    let want_auto = v.get("autostart").and_then(Value::as_bool);
-    let has_auto = autostart::status().map(|s| s.is_some()).unwrap_or(false);
-    let want = want_auto.unwrap_or(has_auto);
     let changed = next.to_json() != app.settings.to_json();
+    let current = autostart::status();
+    let requested = v.get("autostart").and_then(Value::as_bool);
+    let update = match autostart_update(&current, requested, changed) {
+        Ok(update) => update,
+        Err(e) => return json_resp(500, &json!({"ok": false, "error": format!("{e:#}")})),
+    };
 
     if !changed {
-        // 只改了开机自启：写注册表即生效，不重启
-        let mut auto_changed = false;
-        if want != has_auto {
+        // 只改了开机自启：仍持有保存锁，但无需标记服务正在重启。
+        if let Some(want) = update {
             if let Err(e) = set_autostart(want) {
-                crate::SHUTTING_DOWN.store(false, Ordering::SeqCst);
                 return json_resp(
                     500,
                     &json!({"ok": false, "error": format!("设置开机自启失败：{e:#}")}),
                 );
             }
-            auto_changed = true;
         }
-        crate::SHUTTING_DOWN.store(false, Ordering::SeqCst);
-        return json_resp(
-            200,
-            &json!({
-                "ok": true,
-                "restarting": false,
-                "changed": auto_changed,
-                "autostart": want,
-            }),
-        );
+        let result = json!({"ok": true, "restarting": false, "changed": update.is_some()});
+        return json_resp(200, &with_autostart(result, current, update));
     }
 
-    // 回滚用：配置写坏之前的样子
-    // 回滚需要两件事：原来的字节（读得到才有），以及"原本到底有没有这个文件"。
-    // 首次保存时文件本来不存在，回滚就得把它删掉——只写回旧字节是不够的。
-    let cfg_path = crate::config::config_path();
-    let existed = cfg_path.as_ref().map(|p| p.exists()).unwrap_or(false);
-    let prev = cfg_path.as_ref().and_then(|p| std::fs::read(p).ok());
+    // 将要联动修改自启时，先确保能够回滚配置。只有原件不存在才允许回滚时删除。
+    let prev = if update.is_some() {
+        match crate::config::config_path().map(std::fs::read) {
+            Some(Ok(bytes)) => Some(bytes),
+            Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Some(Err(e)) => return json_resp(500, &json!({
+                "ok": false, "error": format!("读取原配置失败，无法保证回滚：{e}"),
+            })),
+            None => return json_resp(500, &json!({"ok": false, "error": "无法定位配置文件"})),
+        }
+    } else {
+        None
+    };
+    // 副作用开始前先竖牌子：并发的第二个保存会拿到 503，而不是各排一次重启
+    crate::SHUTTING_DOWN.store(true, Ordering::SeqCst);
     let path = match next.save() {
         Ok(p) => p,
         Err(e) => {
@@ -395,62 +419,11 @@ fn save_config(app: &App, body: &str) -> Body {
         }
     };
 
-    // 自启命令里只有 exe + `serve --autostart`，数据目录由这份配置决定。
-    // 命令与注册表里的不同才重写：改了数据目录/换了 exe 位置能跟上，
-    // 其余情况不白动注册表。
-    //
-    // 配置与注册表是一个事务：**任何一步失败都回滚配置并明确报错**。
-    // 以前关闭自启失败会被 `let _ =` 吞掉、照样回 200，用户以为关掉了其实没关
-    // （审查 P2-08 第二轮）。
-    let auto_result = if want {
-        let desired = autostart::command().unwrap_or_default();
-        let current = if has_auto {
-            autostart::status().ok().flatten()
-        } else {
-            None
-        };
-        if current.as_deref() == Some(desired.as_str()) {
-            Ok(())
-        } else {
-            set_autostart(true)
-        }
-    } else if has_auto {
-        set_autostart(false)
-    } else {
-        Ok(())
-    };
-    if let Err(e) = auto_result {
-        // 回滚本身也可能失败（文件被占用 / 目录只读）。那种情况下不能对用户
-        // 说"已回滚"——他需要知道磁盘上现在是新配置。
-        let rolled_back = restore_config(&path, prev.as_ref(), existed);
+    if let Err(e) = update.map(set_autostart).transpose() {
+        let failure = autostart_failure(&path, prev.as_deref(), e);
         crate::SHUTTING_DOWN.store(false, Ordering::SeqCst);
-        let detail = if rolled_back {
-            "配置已回滚".to_string()
-        } else {
-            // 写回失败时文件可能既不是旧内容、也不算完整的新内容，
-            // 所以只说"无法确认"，不要替用户断言磁盘上是什么
-            format!(
-                "回滚未成功，无法确认 {} 的磁盘内容，请检查或删除后重新保存",
-                path.display()
-            )
-        };
-        return json_resp(
-            500,
-            &json!({
-                "ok": false,
-                "rolled_back": rolled_back,
-                "error": format!("设置开机自启失败（{detail}）：{e:#}"),
-            }),
-        );
+        return json_resp(500, &failure);
     }
-
-    // 监听地址变了：新实例不再答复旧地址，页面必须被明确告知去新地址，
-    // 否则它只能对着一个永远不会有人接的端口轮询（审查 P2-08）
-    let next_url = if next.socket_addr() != app.cfg.socket_addr() {
-        Some(format!("http://{}/", next.socket_addr()))
-    } else {
-        None
-    };
 
     // 先把响应发回去，再重启，避免浏览器拿到连接重置
     std::thread::spawn(|| {
@@ -462,24 +435,35 @@ fn save_config(app: &App, body: &str) -> Body {
         }
     });
 
-    json_resp(
-        200,
-        &json!({
-            "ok": true,
-            "restarting": true,
-            "path": path.display().to_string(),
-            "next_url": next_url,
-            "autostart": want,
-        }),
-    )
+    let result = json!({
+        "ok": true,
+        "restarting": true,
+        "started_unix": util::unix(app.started),
+        "path": path.display().to_string(),
+        "next_url": next_url,
+    });
+    json_resp(200, &with_autostart(result, current, update))
+}
+
+fn autostart_failure(path: &Path, prev: Option<&[u8]>, error: anyhow::Error) -> Value {
+    let rolled_back = restore_config(path, prev);
+    let detail = if rolled_back {
+        "配置已回滚".to_string()
+    } else {
+        format!("回滚未成功，无法确认 {} 的磁盘内容，请检查后重新保存", path.display())
+    };
+    json!({
+        "ok": false,
+        "rolled_back": rolled_back,
+        "error": format!("设置开机自启失败（{detail}）：{error:#}"),
+    })
 }
 
 /// 把配置文件恢复成保存前的样子。
 ///
 /// 首次保存时本来就没有这个文件：回滚要把它**删掉**，否则下次启动会悄悄
 /// 应用一份用户以为"保存失败"的配置（审查 P2-08 第二轮）。
-/// 只有"原本不存在"才删；原本存在却读不出来时宁可留着，也不销毁用户的配置。
-fn restore_config(path: &Path, prev: Option<&Vec<u8>>, existed: bool) -> bool {
+fn restore_config(path: &Path, prev: Option<&[u8]>) -> bool {
     match prev {
         // 回滚本身也要原子：直接覆盖写万一中途失败，文件会变成半截内容，
         // 既不是旧配置也不是完整的新配置
@@ -497,9 +481,10 @@ fn restore_config(path: &Path, prev: Option<&Vec<u8>>, existed: bool) -> bool {
             }
         }
         // 原本不存在：删掉新写的文件；已经不在磁盘上也算成功
-        None if !existed => !path.exists() || std::fs::remove_file(path).is_ok(),
-        // 原本存在却读不出来：没法恢复，如实返回失败
-        None => false,
+        None => match std::fs::remove_file(path) {
+            Ok(()) => true,
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        },
     }
 }
 
@@ -661,6 +646,102 @@ fn chart_html(hours: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreadable_autostart_is_unknown_and_cannot_be_changed() {
+        let current = Err(anyhow!("拒绝访问"));
+        for changed in [false, true] {
+            for enabled in [false, true] {
+                let err = autostart_update(&current, Some(enabled), changed).unwrap_err();
+                assert!(err.to_string().contains("拒绝访问"));
+            }
+            assert_eq!(autostart_update(&current, None, changed).unwrap(), None);
+        }
+        let response = with_autostart(json!({}), current, None);
+        assert_eq!(response.get("autostart"), Some(&Value::Null));
+        assert!(response["autostart_error"].as_str().unwrap().contains("拒绝访问"));
+    }
+
+    #[test]
+    fn autostart_changes_only_when_needed() {
+        let missing = Ok(None);
+        let old = Ok(Some("old.exe serve --autostart".to_string()));
+        let installed = Ok(Some(autostart::command().unwrap()));
+        assert_eq!(autostart_update(&missing, Some(false), true).unwrap(), None);
+        assert_eq!(autostart_update(&missing, Some(true), false).unwrap(), Some(true));
+        assert_eq!(autostart_update(&installed, None, true).unwrap(), None);
+        assert_eq!(autostart_update(&installed, Some(false), false).unwrap(), Some(false));
+        assert_eq!(autostart_update(&old, None, true).unwrap(), Some(true));
+        assert_eq!(with_autostart(json!({}), installed, Some(false))["autostart"], false);
+    }
+
+    #[test]
+    fn autostart_write_denied_rolls_back_config_and_reports_failure() {
+        let dir = std::env::temp_dir().join(format!("hidread-rollback-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.json");
+        let prev = br#"{"tray":false}"#;
+        let next = br#"{"tray":true}"#;
+        for previous in [Some(prev.as_slice()), None] {
+            std::fs::write(&path, next).unwrap();
+            let failure = autostart_failure(&path, previous, anyhow!("删除自启项失败：拒绝访问"));
+            assert_eq!(failure["ok"], false);
+            assert_eq!(failure["rolled_back"], true);
+            assert!(failure["error"].as_str().unwrap().contains("拒绝访问"));
+            match previous {
+                Some(bytes) => assert_eq!(std::fs::read(&path).unwrap(), bytes),
+                None => assert!(!path.exists()),
+            }
+        }
+        // 用目录模拟回滚目标不可写，不能向用户声称已回滚。
+        std::fs::create_dir(&path).unwrap();
+        let failure = autostart_failure(&path, None, anyhow!("拒绝访问"));
+        assert_eq!(failure["rolled_back"], false);
+        assert!(failure["error"].as_str().unwrap().contains("回滚未成功"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn business_day_totals_match_across_views() {
+        use chrono::{Duration, TimeZone};
+        let mut cfg = Config::default();
+        cfg.data_dir = std::env::temp_dir().join(format!("hidread-views-{}", std::process::id()));
+        std::fs::create_dir(&cfg.data_dir).unwrap();
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+        let date = day.to_string();
+        let at = |h, m| Local.from_local_datetime(&day.and_hms_opt(h, m, 0).unwrap()).unwrap();
+        for (id, a, b) in [(1, at(3, 30), at(4, 30)), (2, at(4, 32), at(5, 0))] {
+            util::append_line(&cfg.sessions_path(), &format!(
+                "{id},{},{},{},{},{},no_reply", util::rfc3339(a), a.timestamp(),
+                util::rfc3339(b), b.timestamp(), (b - a).num_seconds()
+            )).unwrap();
+        }
+        let app = App::new_readonly(cfg).unwrap();
+        let now = at(3, 0) + Duration::days(1);
+        let daily = app.daily_json(Some(day), 1, now);
+        let week = app.week_json(Some(&date), 1, now);
+        let list = app.sessions_json(None, now);
+        let prev = app.sessions_json(Some("2026-12-30"), now);
+        let usage = app.usage_json(1, now);
+        let today = app.session_json(now);
+        std::fs::remove_dir_all(&app.cfg.data_dir).unwrap();
+        assert_eq!(daily["days"][0]["online_s"], 3480);
+        assert!(daily_csv(&daily).contains(&format!("{date},1,3480,")));
+        assert_eq!(week["total_s"], 3480);
+        assert_eq!(today["today"]["online_s"], 3480);
+        assert_eq!(usage["days"][0]["date"], date);
+        assert_eq!(usage["days"][0]["total_s"], 3480);
+        assert_eq!(usage["days"][0]["hours"][0], 58);
+        assert_eq!(list["day"], date);
+        assert_eq!(list["online_s"], 3480);
+        assert_eq!(list["count"], 2);
+        assert_eq!(list["wake_count"], 1);
+        assert_eq!(list["sessions"][0]["duration_s"], 3600);
+        assert_eq!(list["sessions"][0]["online_s"], 1800);
+        assert_eq!(prev["online_s"], 1800);
+        assert_eq!(prev["wake_count"], 1);
+        assert_eq!(daily["days"][0]["longest_s"], 1800);
+    }
 
     #[test]
     fn origin_host_parses_scheme_and_port() {

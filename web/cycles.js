@@ -8,7 +8,7 @@ function cycleStats(rows){
   const discharges=rows.filter(c=>c.kind==='discharge');
   const measured=c=>c.start_level!=null && c.end_level!=null && c.end_unix>c.start_unix && c.start_unix!=null;
   const valid=discharges.filter(c=>measured(c) && ['charged','partial'].includes(c.quality)
-    && c.online_recorded && c.online_s>0 && c.online_s<=c.duration_s);
+    && c.online_s>0 && c.online_s<=c.duration_s);
   const charges=rows.filter(c=>c.kind==='charge' && measured(c) && ['full','partial','backfill'].includes(c.quality)
     && c.duration_s>0);
   const mean=(list,key)=>list.length?fmtDur(list.reduce((s,c)=>s+c[key],0)/list.length):'—';
@@ -27,7 +27,7 @@ function exportCycles(rows){
     const s=String(value??'');
     return /[",\r\n]/.test(s)?'"'+s.replaceAll('"','""')+'"':s;
   }
-  const lines=rows.map(c=>keys.map(k=>cell(k==='online_s'&&!c.online_recorded?'':c[k])).join(','));
+  const lines=rows.map(c=>keys.map(k=>cell(c[k])).join(','));
   const csv='\uFEFF'+[keys.join(','),...lines].join('\r\n')+'\r\n';
   const a=document.createElement('a');
   a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv;charset=utf-8'}));
@@ -143,7 +143,7 @@ function openCycles(selected){
       const level=v=>v==null?'—':v+'%';
       $('cyc-meta').textContent=fmtMDT(c.start_at,true)+' 至 '+fmtMDT(c.end_at,true)
         +' · '+level(c.start_level)+' → '+level(c.end_level)+' · 时长 '+c.duration_text
-        +' · 在线 '+(c.online_recorded?c.online_text:'未记录')+' · '+(QL[c.quality]||c.quality);
+        +' · 在线 '+c.online_text+' · '+(QL[c.quality]||c.quality);
       plot.textContent='正在读取周期曲线…';
       plot.setAttribute('aria-busy','true');
       if(table.hasChildNodes()){

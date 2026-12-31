@@ -90,8 +90,12 @@ fn history_date(path: &Path) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()
 }
 
+pub(crate) fn first_archive_day(today: NaiveDate) -> NaiveDate {
+    today.with_day(1).unwrap() - Months::new(11)
+}
+
 fn archive(root: &Path, cfg: &Config, today: NaiveDate) -> Result<()> {
-    let first = today.with_day(1).unwrap() - Months::new(11);
+    let first = first_archive_day(today);
     for (day, src) in crate::history::record_files(cfg)? {
         if day < first || day >= today || src.path() != cfg.history_path(day) {
             continue;
@@ -171,7 +175,8 @@ mod tests {
         for name in LEDGERS {
             assert_eq!(fs::read_to_string(first.join(name)).unwrap(), name);
         }
-        assert_eq!(util::read_json_file(&first.join("config.json")).unwrap(), settings.to_json());
+        let saved: serde_json::Value = util::read_json_file(&first.join("config.json")).unwrap().unwrap();
+        assert_eq!(saved, settings.to_json());
         for n in 1..=6 {
             let date = today + Days::new(n * 7);
             assert_eq!(run(&cfg, &settings, date).unwrap(), date);

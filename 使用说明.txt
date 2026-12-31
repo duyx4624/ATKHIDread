@@ -29,4 +29,11 @@ Windows 托盘鼠标电量记录工具（ATK 方案 2.4G 鼠标）
     .\migrate-records.ps1 -DataDir .\data -DryRun
     .\migrate-records.ps1 -DataDir .\data
   第一行仅预览，第二行正式移动。遇到同名文件会停止，请先核对，避免覆盖。
+  周期账本固定为 14 列，充电快照须有独立编号。升级或恢复备份时先退出程序，在副本上按顺序执行。
+    pwsh -File .\migrate-cycles.ps1 -DataDir .\data -Mode fill -DryRun
+    pwsh -File .\migrate-cycles.ps1 -DataDir .\data -Mode fill
+    pwsh -File .\migrate-cycles.ps1 -DataDir .\data -Mode state -DryRun
+    pwsh -File .\migrate-cycles.ps1 -DataDir .\data -Mode state
+  fill 只用于已确认的旧放电行，疑似截断时先查备份。没有账本时跳过 fill。state 迁移快照。
+  每步先看预览，迁移后核对编号和统计再切换。保留备份原件。
   卸载前先关闭「开机自启」，再退出程序，按需留存配置和数据后删除文件。

@@ -11,11 +11,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, WIN32_ERROR};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
-    REG_VALUE_TYPE,
+    REG_EXPAND_SZ, REG_VALUE_TYPE,
 };
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -92,6 +92,15 @@ fn same_path(a: &Path, b: &Path) -> bool {
     norm(a) == norm(b)
 }
 
+/// 只有键或值确实不存在才算未安装。权限不足等错误必须由调用方处理。
+fn registry_found(code: WIN32_ERROR, action: &'static str) -> Result<bool> {
+    if code == ERROR_FILE_NOT_FOUND {
+        return Ok(false);
+    }
+    code.ok().context(action)?;
+    Ok(true)
+}
+
 /// 删除自启项；原本不存在时返回 `false`。
 pub fn uninstall() -> Result<bool> {
     let sub = wide(RUN_KEY);
@@ -99,27 +108,21 @@ pub fn uninstall() -> Result<bool> {
 
     unsafe {
         let mut hkey = HKEY::default();
-        match RegOpenKeyExW(
+        let opened = RegOpenKeyExW(
             HKEY_CURRENT_USER,
             PCWSTR(sub.as_ptr()),
             0,
             KEY_SET_VALUE,
             &mut hkey,
-        )
-        .ok()
-        {
-            Ok(()) => {}
-            Err(_) => return Ok(false),
+        );
+        if !registry_found(opened, "打开 Run 注册表项以删除自启项失败")? {
+            return Ok(false);
         }
 
         let res = RegDeleteValueW(hkey, PCWSTR(name.as_ptr()));
         let _ = RegCloseKey(hkey);
 
-        if res == ERROR_FILE_NOT_FOUND {
-            return Ok(false);
-        }
-        res.ok().context("删除自启项失败")?;
-        Ok(true)
+        registry_found(res, "删除自启项失败")
     }
 }
 
@@ -130,16 +133,14 @@ pub fn status() -> Result<Option<String>> {
 
     unsafe {
         let mut hkey = HKEY::default();
-        if RegOpenKeyExW(
+        let opened = RegOpenKeyExW(
             HKEY_CURRENT_USER,
             PCWSTR(sub.as_ptr()),
             0,
             KEY_QUERY_VALUE,
             &mut hkey,
-        )
-        .ok()
-        .is_err()
-        {
+        );
+        if !registry_found(opened, "打开 Run 注册表项以读取自启项失败")? {
             return Ok(None);
         }
 
@@ -153,8 +154,9 @@ pub fn status() -> Result<Option<String>> {
             None,
             Some(&mut size),
         );
-        if probe != windows::Win32::Foundation::ERROR_SUCCESS {
+        if probe.is_err() {
             let _ = RegCloseKey(hkey);
+            registry_found(probe, "查询自启项长度失败")?;
             return Ok(None);
         }
 
@@ -168,17 +170,19 @@ pub fn status() -> Result<Option<String>> {
             Some(&mut size),
         );
         let _ = RegCloseKey(hkey);
-        if read != windows::Win32::Foundation::ERROR_SUCCESS {
+        if !registry_found(read, "读取自启项失败")? {
             return Ok(None);
         }
-
-        let wide_str: Vec<u16> = buf
+        if !matches!(kind, REG_SZ | REG_EXPAND_SZ) || size % 2 != 0 {
+            anyhow::bail!("自启项不是有效的注册表字符串");
+        }
+        let wide_str: Vec<u16> = buf[..size as usize]
             .chunks_exact(2)
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .take_while(|c| *c != 0)
             .collect();
 
-        Ok(Some(String::from_utf16_lossy(&wide_str)))
+        Ok(Some(String::from_utf16(&wide_str).context("自启项包含无效 UTF-16")?))
     }
 }
 
@@ -226,4 +230,20 @@ fn strip_extended(p: PathBuf) -> PathBuf {
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_MORE_DATA, ERROR_SUCCESS};
+
+    #[test]
+    fn only_missing_registry_entries_mean_not_installed() {
+        assert!(registry_found(ERROR_SUCCESS, "test").unwrap());
+        assert!(!registry_found(ERROR_FILE_NOT_FOUND, "test").unwrap());
+        for code in [ERROR_ACCESS_DENIED, ERROR_MORE_DATA] {
+            let err = registry_found(code, "读取自启项失败").unwrap_err();
+            assert!(format!("{err:#}").contains("读取自启项失败"));
+        }
+    }
 }

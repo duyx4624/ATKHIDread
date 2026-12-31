@@ -1,7 +1,7 @@
 //! 时间、时长与 CSV 的小工具。
 
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use chrono::{DateTime, Local, SecondsFormat};
@@ -47,15 +47,70 @@ pub fn hours_text(secs: i64) -> String {
     }
 }
 
-/// 读一个 JSON 文件，容忍 UTF-8 BOM。
-///
-/// Windows PowerShell 5.1 的 `Set-Content -Encoding UTF8` 会写 BOM，
-/// 而 `serde_json::from_str` 遇到 BOM 直接报错——旧实现于是把整份状态快照
-/// 静默忽略，进行中的周期/会话凭空消失（审查 P1-05）。
-pub fn read_json_file(path: &Path) -> Option<serde_json::Value> {
-    let text = fs::read_to_string(path).ok()?;
-    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    serde_json::from_str::<serde_json::Value>(text).ok()
+/// 仅文件不存在时返回 None。兼容 Windows PowerShell 写入的 UTF-8 BOM。
+pub fn read_json_file<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("读取状态失败：{}", path.display())),
+    };
+    let json = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    // serde 也能从位置数组构造结构体，快照只接受具名字段。
+    anyhow::ensure!(json.trim_ascii_start().starts_with(b"{"),
+        "状态文件损坏，预期 JSON 对象：{}", path.display());
+    serde_json::from_slice(json)
+        .map(Some)
+        .with_context(|| format!("状态文件损坏：{}", path.display()))
+}
+
+/// 对账与查询使用相同的记录校验。无法确认完整性时保留原件，停止恢复。
+pub fn ledger_ids(path: &Path, header: &str, valid: impl Fn(&[String]) -> bool)
+    -> Result<(u64, std::collections::HashSet<u64>)>
+{
+    let mut ids = std::collections::HashSet::new();
+    let mut max = 0;
+    for (i, row) in try_read_rows(path)?.iter().enumerate() {
+        anyhow::ensure!(valid(row), "账本记录不完整或损坏：{}，第 {} 条", path.display(), i + 1);
+        if row[0] != header {
+            let id = row[0].parse::<u64>()?;
+            ids.insert(id);
+            max = max.max(id);
+        }
+    }
+    Ok((max.checked_add(1).context("账本 ID 已用尽")?, ids))
+}
+
+/// 仅累积账本需要检查尾行。正常追加只读末字节；缺换行时才核对末行，
+/// 避免失败重试把半行拼到新记录前，或把已写完正文的同一行再写一次。
+pub fn append_record(path: &Path, line: &str, valid: fn(&[String]) -> bool) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut f = OpenOptions::new().create(true).read(true).append(true).open(path)
+        .with_context(|| format!("打开账本失败：{}", path.display()))?;
+    if f.metadata()?.len() > 0 {
+        f.seek(SeekFrom::End(-1))?;
+        let mut last = [0];
+        f.read_exact(&mut last)?;
+        if last[0] != b'\n' {
+            let text = fs::read_to_string(path)?;
+            let tail = text.trim_start_matches('\u{feff}').lines().last().unwrap_or("").trim();
+            if !tail.is_empty() {
+                let fields = split_row(tail);
+                anyhow::ensure!(valid(&fields),
+                    "账本尾行不完整：{}", path.display());
+            }
+            f.write_all(b"\n")?;
+            if tail == line {
+                return Ok(());
+            }
+        }
+    }
+    writeln!(f, "{line}").with_context(|| format!("追加账本失败：{}", path.display()))
+}
+
+fn split_row(line: &str) -> Vec<String> {
+    line.split(',').map(|c| c.trim().to_string()).collect()
 }
 
 /// 追加一行到 CSV，顺带确保父目录存在。
@@ -85,7 +140,7 @@ pub fn try_read_rows(path: &Path) -> Result<Vec<Vec<String>>> {
     };
     Ok(text.trim_start_matches('\u{feff}').lines()
         .filter(|l| !l.trim().is_empty())
-        .map(|l| l.split(',').map(|c| c.trim().to_string()).collect())
+        .map(split_row)
         .collect())
 }
 
@@ -118,9 +173,9 @@ mod tests {
         bytes.extend_from_slice(br#"{"id":7,"start_unix":100}"#);
         std::fs::write(&p, bytes).unwrap();
 
-        let v = read_json_file(&p).expect("带 BOM 的 JSON 不应被整份忽略");
+        let v: serde_json::Value = read_json_file(&p).unwrap().unwrap();
         assert_eq!(v["id"], 7);
-        assert!(read_json_file(&dir.join("missing.json")).is_none());
+        assert!(read_json_file::<serde_json::Value>(&dir.join("missing.json")).unwrap().is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

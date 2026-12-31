@@ -2,7 +2,7 @@
 use serde_json::{json, Value};
 
 fn sample(row: &[String]) -> Option<(i64, f64)> {
-    if row.len() < 13 || row.get(13).is_some_and(|k| k != "discharge")
+    if !crate::cycle::CycleStore::valid_row(row) || row[13] != "discharge"
         || !matches!(row[10].as_str(), "charged" | "partial")
     {
         return None;

@@ -15,7 +15,7 @@
 
 use std::collections::VecDeque;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveDate, Timelike};
 use serde_json::{json, Value};
 
@@ -35,13 +35,21 @@ impl Session {
         (self.sleep_at.unwrap_or(now) - self.wake_at).num_seconds().max(0)
     }
 
-    pub fn to_json(&self, now: DateTime<Local>) -> Value {
+    fn clipped(&self, from: i64, to: i64, now: DateTime<Local>) -> (i64, i64) {
+        let a = self.wake_at.timestamp().max(from);
+        let b = self.sleep_at.unwrap_or(now).min(now).timestamp().min(to);
+        (a, b.max(a))
+    }
+
+    pub fn to_json(&self, now: DateTime<Local>, online_s: i64) -> Value {
         let d = self.duration_s(now);
         json!({
             "wake_at": util::rfc3339(self.wake_at),
             "sleep_at": self.sleep_at.map(util::rfc3339),
             "duration_s": d,
             "duration_text": util::dur_text(d),
+            "online_s": online_s,
+            "online_text": util::dur_text(online_s),
             "end_reason": self.end_reason,
         })
     }
@@ -125,7 +133,7 @@ impl SessionStore {
 
     /// 服务进程用：允许修复状态文件（归档过期会话、清理残留快照）。
     pub fn try_load(cfg: &Config) -> Result<Self> {
-        Self::load_with(cfg, true)
+        Self::load_with(cfg, true, Local::now())
     }
 
     /// 只读查询用（CLI 的 `sessions` / `cycles` / `daily`）：绝不写账本。
@@ -134,38 +142,35 @@ impl SessionStore {
     /// 服务还在跑但设备暂时不应答时，一次查询就会把正在使用的会话截断，
     /// 稍后服务再收尾同一 id，账本里就多出一段重复。
     pub fn load_readonly(cfg: &Config) -> Result<Self> {
-        Self::load_with(cfg, false)
+        Self::load_with(cfg, false, Local::now())
     }
 
-    fn load_with(cfg: &Config, repair: bool) -> Result<Self> {
-        let (max_id, ids) = Self::csv_ids(cfg)?;
+    fn load_with(cfg: &Config, repair: bool, now: DateTime<Local>) -> Result<Self> {
+        let (next_id, ids) = util::ledger_ids(&cfg.sessions_path(), "session_id", Self::valid_row)?;
         let mut store = Self {
             open: None,
             resume: None,
             pending: VecDeque::new(),
-            next_id: max_id + 1,
+            next_id,
         };
 
-        // BOM 容忍：Windows PowerShell 5.1 写的 JSON 带 BOM，直接喂 serde 会整份忽略
-        let Some(v) = util::read_json_file(&cfg.session_state_path()) else {
+        #[derive(serde::Deserialize)]
+        struct State {
+            id: u64,
+            wake_unix: i64,
+            last_seen_unix: Option<i64>,
+        }
+        let path = cfg.session_state_path();
+        let Some(state) = util::read_json_file::<State>(&path)? else {
             return Ok(store);
         };
-        let Some(wake_unix) = v.get("wake_unix").and_then(Value::as_i64) else {
-            return Ok(store);
-        };
-        let last_seen = v
-            .get("last_seen_unix")
-            .and_then(Value::as_i64)
-            .unwrap_or(wake_unix);
-        let id = v.get("id").and_then(Value::as_u64).unwrap_or(1);
-
-        let (Some(wake_at), Some(last_at)) = (
-            DateTime::from_timestamp(wake_unix, 0).map(|t| t.with_timezone(&Local)),
-            DateTime::from_timestamp(last_seen, 0).map(|t| t.with_timezone(&Local)),
-        ) else {
-            return Ok(store);
-        };
-        store.next_id = store.next_id.max(id + 1);
+        let time = |ts| DateTime::from_timestamp(ts, 0)
+            .map(|t| t.with_timezone(&Local))
+            .with_context(|| format!("状态时间戳无效：{}", path.display()));
+        let wake_at = time(state.wake_unix)?;
+        let last_at = time(state.last_seen_unix.unwrap_or(state.wake_unix))?;
+        let id = state.id;
+        store.next_id = store.next_id.max(id.checked_add(1).context("会话 ID 已用尽")?);
 
         // 已入账（上次写完 CSV、状态文件没删干净）：不重复归档
         if ids.contains(&id) {
@@ -175,27 +180,31 @@ impl SessionStore {
             return Ok(store);
         }
 
+        let stale = (now - last_at).num_seconds() > (cfg.tick_s as i64 * 3).max(180);
         let session = Session {
             id,
             wake_at,
             sleep_at: None,
-            end_reason: "ongoing".into(),
+            end_reason: if stale { "service_stop" } else { "ongoing" }.into(),
         };
 
         if !repair {
-            // 只读查询：按旧口径展示成"进行中"，但不写任何文件
-            store.open = Some(session);
+            // 复用待确认会话的查询路径，只在内存中算到末次观测。
+            if stale {
+                store.resume = Some((session, last_at.max(wake_at)));
+            } else {
+                store.open = Some(session);
+            }
             return Ok(store);
         }
 
-        let stale_after = (cfg.tick_s as i64 * 3).max(180);
-        if (Local::now() - last_at).num_seconds() > stale_after {
+        if stale {
             // 服务/机器停过：按最后观测收尾。追加成功才删快照；
             // 失败就把这一行**排进待写队列**——只留文件是不够的，
             // 首拍的 flush 看到"没有进行中的会话"会顺手把快照删掉，
             // 那一行就再也没有第二次机会了。
             let line = Self::row(&session, last_at.max(wake_at), "service_stop");
-            match util::append_line(&cfg.sessions_path(), &line) {
+            match util::append_record(&cfg.sessions_path(), &line, Self::valid_row) {
                 Ok(()) => {
                     let _ = std::fs::remove_file(cfg.session_state_path());
                 }
@@ -209,20 +218,24 @@ impl SessionStore {
         Ok(store)
     }
 
-    /// CSV 里已有的最大 id 与全部 id，用于对账与防重号（只读一次文件）。
-    fn csv_ids(cfg: &Config) -> Result<(u64, Vec<u64>)> {
-        let mut max = 0u64;
-        let mut ids = Vec::new();
-        for r in util::try_read_rows(&cfg.sessions_path())? {
-            if r.is_empty() || r[0] == "session_id" {
-                continue;
-            }
-            if let Ok(id) = r[0].parse::<u64>() {
-                max = max.max(id);
-                ids.push(id);
-            }
+    fn valid_row(r: &[String]) -> bool {
+        (r.len() >= 7 && r[0] == "session_id") || Self::parse_row(r).is_some()
+    }
+
+    fn parse_row(r: &[String]) -> Option<Session> {
+        if r.len() < 7 || r[5].parse::<u64>().is_err()
+            || !matches!(r[6].as_str(), "no_reply" | "service_stop" | "host_suspend")
+        {
+            return None;
         }
-        Ok((max, ids))
+        let wake_at = DateTime::from_timestamp(r[2].parse().ok()?, 0)?.with_timezone(&Local);
+        let end = DateTime::from_timestamp(r[4].parse().ok()?, 0)?.with_timezone(&Local);
+        (end >= wake_at).then_some(Session {
+            id: r[0].parse().ok()?,
+            wake_at,
+            sleep_at: Some(end),
+            end_reason: r[6].clone(),
+        })
     }
 
     fn row(s: &Session, end: DateTime<Local>, reason: &str) -> String {
@@ -244,17 +257,7 @@ impl SessionStore {
     fn closed(cfg: &Config) -> Vec<Session> {
         util::read_rows(&cfg.sessions_path())
             .into_iter()
-            .filter(|r| r.len() >= 7 && r[0] != "session_id")
-            .filter_map(|r| {
-                let wake_unix = r[2].parse::<i64>().ok()?;
-                let end_unix = r[4].parse::<i64>().ok()?;
-                Some(Session {
-                    id: r[0].parse().unwrap_or(0),
-                    wake_at: DateTime::from_timestamp(wake_unix, 0)?.with_timezone(&Local),
-                    sleep_at: Some(DateTime::from_timestamp(end_unix, 0)?.with_timezone(&Local)),
-                    end_reason: r[6].clone(),
-                })
-            })
+            .filter_map(|r| Self::parse_row(&r))
             .collect()
     }
 
@@ -274,7 +277,9 @@ impl SessionStore {
         if let Some((s, last)) = &self.resume {
             let mut s = s.clone();
             s.sleep_at = Some(*last);
-            s.end_reason = "no_reply".into();
+            if s.end_reason == "ongoing" {
+                s.end_reason = "no_reply".into();
+            }
             v.push(s);
         }
         v
@@ -321,7 +326,7 @@ impl SessionStore {
     /// 正在计时的会话的唯一快照，提前删掉会让一次崩溃丢掉整段。
     pub fn flush(&mut self, cfg: &Config) -> Result<()> {
         while let Some(line) = self.pending.front() {
-            util::append_line(&cfg.sessions_path(), line)?;
+            util::append_record(&cfg.sessions_path(), line, Self::valid_row)?;
             self.pending.pop_front();
         }
         // 只有"没有进行中的会话、也没有积压的行"才说明快照已经没有用处
@@ -356,7 +361,7 @@ impl SessionStore {
                 return self.persist(cfg, at);
             }
             let line = Self::row(&s, last_at, "no_reply");
-            if let Err(e) = util::append_line(&cfg.sessions_path(), &line) {
+            if let Err(e) = util::append_record(&cfg.sessions_path(), &line, Self::valid_row) {
                 // 写不进去就留着待确认，下一拍再试，别丢这一段
                 self.resume = Some((s, last_at));
                 return Err(e);
@@ -414,17 +419,21 @@ impl SessionStore {
         self.flush(cfg)
     }
 
-    /// 某一天内开始的会话（含尚未结束的那条）。
-    pub fn for_day(&self, cfg: &Config, date: &str) -> Vec<Session> {
-        let Ok(day) = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d") else {
-            return Vec::new();
-        };
+    /// 保留会话原始起止，另列当日在线秒数。刚唤醒的零秒会话也计入开始日。
+    pub fn for_day(
+        &self, cfg: &Config, day: NaiveDate, now: DateTime<Local>,
+    ) -> Vec<(Session, i64)> {
+        let bounds = business_bounds(day, 1);
         let mut out = self
             .all(cfg)
             .into_iter()
-            .filter(|s| s.wake_at.date_naive() == day)
+            .filter_map(|s| {
+                let (a, b) = s.clipped(bounds[0], bounds[1], now);
+                let started = s.wake_at <= now && (bounds[0]..bounds[1]).contains(&s.wake_at.timestamp());
+                (b > a || started).then_some((s, b - a))
+            })
             .collect::<Vec<_>>();
-        out.sort_by_key(|s| s.wake_at);
+        out.sort_by_key(|(s, _)| s.wake_at);
         out
     }
 
@@ -471,8 +480,7 @@ impl SessionStore {
 
     /// 取 `[from, to)` 内所有会话区间（未合并、已裁剪、已排序）。
     ///
-    /// 与 `intervals_between` 分开是因为"读一次文件、派生出多个视图"更划算：
-    /// `/week` 既要合并区间画图、又要原始区间统计，旧实现为此读了两遍 CSV。
+    /// `/week` 既要合并区间画图、又要原始区间统计，只读一次 CSV。
     pub fn spans_between(
         &self,
         cfg: &Config,
@@ -483,8 +491,7 @@ impl SessionStore {
         let mut out: Vec<(i64, i64)> = self.all(cfg)
             .into_iter()
             .filter_map(|s| {
-                let a = s.wake_at.timestamp().max(from);
-                let b = s.sleep_at.unwrap_or(now).timestamp().min(to);
+                let (a, b) = s.clipped(from, to, now);
                 (b > a).then_some((a, b))
             })
             .collect();
@@ -509,71 +516,34 @@ impl SessionStore {
         merged
     }
 
-    /// 取 `[from, to)` 内所有会话区间，并裁剪到该窗口（跨天会话会被截断）。
-    pub fn intervals_between(
-        &self,
-        cfg: &Config,
-        from: i64,
-        to: i64,
-        now: DateTime<Local>,
-        merge: bool,
-    ) -> Vec<(i64, i64)> {
-        let spans = self.spans_between(cfg, from, to, now);
-        if !merge {
-            return spans;
-        }
-        // 合并只用于"画图好看"；统计时长要用未合并的原始区间，
-        // 否则鼠标休眠的那几分钟会被算进使用时间
-        let merge_gap = (cfg.sleep_s as i64 * 3).max(300);
-        Self::merge(&spans, merge_gap)
-    }
-
-    /// 最近 `days` 天，每小时在线多少分钟（0–60）。用于"课程表"热力图。
-    ///
-    /// 按会话区间与小时窗口求交集，而不是数采样点——采样点受节拍与休眠影响，
-    /// 会系统性低估真实在线分钟数。
-    pub fn usage(&self, cfg: &Config, days: i64) -> Vec<Value> {
-        let now = Local::now();
+    /// 最近若干业务日的每小时在线分钟数。只在输出时取整，总时长保留秒。
+    pub fn usage(&self, cfg: &Config, days: i64, now: DateTime<Local>) -> Vec<Value> {
         let days = days.clamp(1, 90);
-        let today = now.date_naive();
-
-        // 走合并后的区间：休眠造成的小间隙不该被算成两次使用
-        let win_start = (today - ChronoDuration::days(days - 1))
-            .and_hms_opt(0, 0, 0)
-            .and_then(|d| d.and_local_timezone(Local).earliest())
-            .map(|d| d.timestamp())
-            .unwrap_or(0);
-        let spans = self.intervals_between(cfg, win_start, now.timestamp(), now, true);
+        let first = business_today(now) - ChronoDuration::days(days - 1);
+        let bounds = business_bounds(first, days);
+        let spans = self.spans_between(cfg, bounds[0], now.timestamp(), now);
 
         let mut out = Vec::new();
-        for offset in (0..days).rev() {
-            let day = today - ChronoDuration::days(offset);
-            let Some(d0) = business_day_start(day) else {
-                continue;
-            };
-            let d1 = business_day_start(day + ChronoDuration::days(1)).unwrap_or(d0 + 86_400);
+        for (i, window) in bounds.windows(2).enumerate() {
+            let day = first + ChronoDuration::days(i as i64);
             let mut hours = [0i64; 24];
-
-            for (s, e) in &spans {
-                let a = (*s).max(d0);
-                let b = (*e).min(d1);
-                if b <= a {
-                    continue;
-                }
-                for (h, slot) in hours.iter_mut().enumerate() {
-                    let hs = d0 + h as i64 * 3_600;
-                    let x = a.max(hs);
-                    let y = b.min(hs + 3_600);
-                    if y > x {
-                        *slot += (y - x) / 60;
-                    }
+            for &(s, e) in &spans {
+                let mut a = s.max(window[0]);
+                let b = e.min(window[1]);
+                // 按本地钟点归桶。夏令时回拨的重复小时共享一格，跳过的小时留空。
+                while a < b {
+                    let t = DateTime::from_timestamp(a, 0).unwrap().with_timezone(&Local);
+                    let h = ((t.hour() + 20) % 24) as usize;
+                    let next = (a + 3600 - i64::from(t.num_seconds_from_midnight() % 3600)).min(b);
+                    hours[h] += next - a;
+                    a = next;
                 }
             }
 
-            let total_s = hours.iter().sum::<i64>() * 60;
+            let total_s = hours.iter().sum::<i64>();
             out.push(json!({
                 "date": day.format("%Y-%m-%d").to_string(),
-                "hours": hours.to_vec(),
+                "hours": hours.map(|s| s / 60),
                 "total_s": total_s,
             }));
         }
@@ -585,12 +555,7 @@ impl SessionStore {
     ///
     /// 时长口径与 `/week` 一致：按业务日裁剪，跨午夜的会话不会整段压在前一天。
     /// `sessions` 计数仍按"开始日"归属，所以它与时长不是同一个分母。
-    pub fn daily(&self, cfg: &Config, days: i64) -> Vec<Value> {
-        self.daily_until(cfg, days, Local::now())
-    }
-
-    /// `now` 显式传入，便于测试固定"今天"。`daily` 只是它的当前时间版本。
-    fn daily_until(&self, cfg: &Config, days: i64, now: DateTime<Local>) -> Vec<Value> {
+    pub fn daily_until(&self, cfg: &Config, days: i64, now: DateTime<Local>) -> Vec<Value> {
         let days = days.clamp(1, 400);
         let start = business_today(now) - ChronoDuration::days(days - 1);
         self.daily_from(cfg, start, days, now)
@@ -606,51 +571,29 @@ impl SessionStore {
 
         // 只读一次 sessions.csv：之前是每天读一遍，90 天视图要读 90 次
         let all = self.all(cfg);
-        let spans: Vec<(i64, i64)> = all
-            .iter()
-            .map(|s| {
-                let a = s.wake_at.timestamp();
-                (a, s.sleep_at.unwrap_or(now).timestamp().max(a))
-            })
-            .collect();
-
-        for offset in 0..days {
-            let day = start + ChronoDuration::days(offset);
+        let bounds = business_bounds(start, days);
+        for (i, window) in bounds.windows(2).enumerate() {
+            let day = start + ChronoDuration::days(i as i64);
             let date = day.format("%Y-%m-%d").to_string();
-            let Some(d0) = business_day_start(day) else {
-                continue;
-            };
-            // 业务日长度按本地时间逐日计算：夏令时切换日可能是 23 或 25 小时
-            let d1 = business_day_start(day + ChronoDuration::days(1)).unwrap_or(d0 + 86_400);
+            let (d0, d1) = (window[0], window[1]);
             let win_end = d1.min(now.timestamp());
 
-            let online: i64 = spans
-                .iter()
-                .map(|&(a, b)| (b.min(win_end) - a.max(d0)).max(0))
-                .sum();
-
-            let sessions: Vec<&Session> = all
-                .iter()
-                .filter(|s| {
-                    let t = s.wake_at.timestamp();
-                    t >= d0 && t < d1
-                })
-                .collect();
-            let longest = sessions
-                .iter()
-                .map(|s| s.duration_s(now))
-                .max()
-                .unwrap_or(0);
-            let first_wake = sessions
-                .iter()
-                .map(|s| s.wake_at)
-                .min()
-                .map(|t| t.format("%H:%M").to_string());
-            let last_sleep = sessions
-                .iter()
-                .filter_map(|s| s.sleep_at)
-                .max()
-                .map(|t| t.format("%H:%M").to_string());
+            let (mut online, mut longest, mut wakes) = (0, 0, 0);
+            let mut first_wake = None;
+            let mut last_sleep = None;
+            for s in &all {
+                let (a, b) = s.clipped(d0, d1, now);
+                online += b - a;
+                longest = longest.max(b - a);
+                // 唤醒和休眠各按事件发生的业务日归属。
+                if s.wake_at <= now && (d0..d1).contains(&s.wake_at.timestamp()) {
+                    wakes += 1;
+                    first_wake = Some(s.wake_at.min(first_wake.unwrap_or(s.wake_at)));
+                }
+                if let Some(t) = s.sleep_at.filter(|t| *t <= now && (d0..d1).contains(&t.timestamp())) {
+                    last_sleep = last_sleep.max(Some(t));
+                }
+            }
 
             // 读入边界两侧的相邻点，电量按点归属，有线时长按区间裁剪。
             let cap = cfg.history_interval_s as i64 + cfg.tick_s.max(5) as i64;
@@ -680,12 +623,12 @@ impl SessionStore {
 
             out.push(json!({
                 "date": date,
-                "sessions": sessions.len(),
+                "sessions": wakes,
                 "online_s": online,
                 "online_text": util::dur_text(online),
                 "offline_s": (win_end - d0 - online).max(0),
-                "first_wake": first_wake,
-                "last_sleep": last_sleep,
+                "first_wake": first_wake.map(|t| t.format("%H:%M").to_string()),
+                "last_sleep": last_sleep.map(|t| t.format("%H:%M").to_string()),
                 "longest_s": longest,
                 "level": {
                     "first": levels.first(),
@@ -758,6 +701,52 @@ mod tests {
         assert_eq!(days[1]["online_s"], 3600);
         assert_eq!(days, s.daily_until(&c, 2, now));
         assert!(s.daily_from(&c, next.succ_opt().unwrap(), 7, now).is_empty());
+    }
+
+    #[test]
+    fn usage_sums_seconds_before_converting_to_minutes() {
+        let c = cfg("usage-seconds");
+        let day = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
+        let start = at(day, 4, 0);
+        for (id, a, b) in [(1, 0, 31), (2, 600, 631), (3, 3599, 3602)] {
+            append_session(
+                &c, id, start + ChronoDuration::seconds(a), start + ChronoDuration::seconds(b),
+                "no_reply",
+            );
+        }
+        let store = SessionStore::load_readonly(&c).unwrap();
+        let now = at(day, 6, 0);
+        let usage = store.usage(&c, 1, now);
+        assert_eq!(usage[0]["hours"][0], 1);
+        assert_eq!(usage[0]["hours"][1], 0);
+        assert_eq!(usage[0]["total_s"], 65);
+        assert_eq!(store.daily_until(&c, 1, now)[0]["online_s"], 65);
+    }
+
+    #[test]
+    fn ongoing_session_splits_at_four_without_an_extra_wake() {
+        let c = cfg("ongoing-split");
+        let day = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
+        let mut store = SessionStore::load(&c);
+        store.ensure_open(&c, at(day, 3, 30)).unwrap();
+        assert!(store.for_day(&c, day, at(day, 4, 0)).is_empty());
+        let now = at(day, 4, 30);
+        let daily = store.daily_until(&c, 2, now);
+        let usage = store.usage(&c, 2, now);
+        for i in 0..2 {
+            assert_eq!(daily[i]["online_s"], 1800);
+            assert_eq!(usage[i]["total_s"], 1800);
+        }
+        assert_eq!(daily[0]["sessions"], 1);
+        assert_eq!(daily[1]["sessions"], 0);
+        assert_eq!(store.for_day(&c, day, now)[0].1, 1800);
+        assert_eq!(store.for_day(&c, day.pred_opt().unwrap(), now)[0].1, 1800);
+        store.close(&c, now, "no_reply").unwrap();
+        let closed = store.daily_until(&c, 2, now);
+        assert_eq!(closed[0]["first_wake"], "03:30");
+        assert_eq!(closed[0]["last_sleep"], Value::Null);
+        assert_eq!(closed[1]["first_wake"], Value::Null);
+        assert_eq!(closed[1]["last_sleep"], "04:30");
     }
 
     #[test]
@@ -858,8 +847,11 @@ mod tests {
         )
         .unwrap();
 
-        let ro = SessionStore::load_readonly(&c).unwrap();
-        assert!(ro.current().is_some(), "只读模式按进行中展示");
+        let ro = SessionStore::load_with(&c, false, at(day, 12, 0)).unwrap();
+        assert!(ro.current().is_none());
+        let rows = ro.all(&c);
+        assert_eq!(rows[0].sleep_at, Some(at(day, 9, 30)));
+        assert_eq!(rows[0].duration_s(Local::now()), 1800);
         assert!(
             !c.sessions_path().exists(),
             "只读查询不能往 sessions.csv 里写行"
@@ -868,6 +860,42 @@ mod tests {
             c.session_state_path().exists(),
             "只读查询不能删状态文件"
         );
+    }
+
+    #[test]
+    fn readonly_snapshot_obeys_recovery_window_across_four() {
+        let mut c = cfg("readonly-boundary");
+        c.tick_s = 100;
+        let day = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+        let wake = at(day, 3, 30);
+        let last = at(day, 4, 30);
+        let path = c.session_state_path();
+        util::write_json_atomic(&path, &json!({
+            "id":42, "wake_unix":wake.timestamp(), "last_seen_unix":last.timestamp()
+        })).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let modified = path.metadata().unwrap().modified().unwrap();
+        let boundary = last + ChronoDuration::seconds(300);
+        let fresh = SessionStore::load_with(&c, false, boundary).unwrap();
+        assert!(fresh.current().is_some());
+        assert_eq!(fresh.for_day(&c, day, boundary)[0].1, 2100);
+        let expired = SessionStore::load_with(&c, false, boundary + ChronoDuration::seconds(1)).unwrap();
+        assert!(expired.current().is_none());
+        let now = at(day, 12, 0);
+        for d in [day.pred_opt().unwrap(), day] {
+            assert_eq!(expired.for_day(&c, d, now)[0].1, 1800);
+            assert_eq!(expired.daily_from(&c, d, 1, now)[0]["online_s"], 1800);
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(path.metadata().unwrap().modified().unwrap(), modified);
+        assert!(!c.sessions_path().exists());
+
+        // 时钟回拨使最后观测早于唤醒时，不给这段记录补出负时长。
+        util::write_json_atomic(&path, &json!({
+            "id":42, "wake_unix":wake.timestamp(), "last_seen_unix":wake.timestamp() - 1
+        })).unwrap();
+        let reversed = SessionStore::load_with(&c, false, now).unwrap();
+        assert_eq!(reversed.all(&c)[0].sleep_at, Some(wake));
     }
 
     /// 审查 P1-02：收尾写失败时不能丢这一行，恢复可写后要补上。
@@ -895,7 +923,38 @@ mod tests {
         assert_eq!(rows[0][5], "3600", "时长仍是 9:00→10:00");
     }
 
-    /// 审查 P1-02：状态文件里那条如果已经入账，重启后不能重复归档。
+    /// 保留坏尾行和原快照。修复后重复启动只能补写一次。
+    #[test]
+    fn recovery_session_tail_and_retry() {
+        let c = cfg("broken-tail");
+        let state = br#"{"id":42,"wake_unix":100,"last_seen_unix":200}"#;
+        std::fs::write(c.session_state_path(), state).unwrap();
+        for tail in ["42,2023-", "42,x,100,y,bad,100,no_reply\n", "42,x,100,y,200,100,",
+                     "42,x,100,y,200,100,no_rep"] {
+            std::fs::write(c.sessions_path(), tail).unwrap();
+            assert!(SessionStore::try_load(&c).is_err());
+            assert_eq!(std::fs::read(c.session_state_path()).unwrap(), state);
+            assert_eq!(std::fs::read_to_string(c.sessions_path()).unwrap(), tail);
+        }
+        std::fs::write(c.sessions_path(), "41,x,10,y,20,10,no_reply").unwrap();
+        SessionStore::try_load(&c).unwrap();
+        std::fs::write(c.session_state_path(), state).unwrap();
+        SessionStore::try_load(&c).unwrap();
+        assert_eq!(SessionStore::closed(&c).len(), 2);
+        assert!(!c.session_state_path().exists());
+    }
+
+    #[test]
+    fn recovery_session_bad_state() {
+        let c = cfg("bad-state");
+        for bad in ["{bad", "{}", "[42,100,200]", r#"{"id":42,"wake_unix":0,"last_seen_unix":"bad"}"#] {
+            std::fs::write(c.session_state_path(), bad).unwrap();
+            assert!(SessionStore::try_load(&c).is_err());
+            assert!(SessionStore::load_readonly(&c).is_err());
+            assert_eq!(std::fs::read_to_string(c.session_state_path()).unwrap(), bad);
+        }
+    }
+
     #[test]
     fn restart_skips_already_archived_session() {
         let c = cfg("dedupe");

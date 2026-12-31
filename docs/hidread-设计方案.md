@@ -39,8 +39,8 @@
 | `records/YYYY/MM/history-YYYY-MM-DD.csv` | 自然日采样。电量或插拔变化、离线断点及基线间隔触发写入，默认基线 300 秒。 |
 | `records/YYYY/MM/events-YYYY-MM-DD.csv` | 上线、离线和重启等事件。 |
 | `sessions.csv` | 每段会话的起止、时长和结束原因。 |
-| `cycles.csv` | 周期起止、电量、历时、在线时长和质量。第 14 列 `kind` 区分充放电，旧行缺列时按放电读取。 |
-| `session-state.json`、`cycle-state.json` | 进行中的会话及周期，用于重启恢复。 |
+| `cycles.csv` | 固定 14 列，第 13 列 `online_s` 记录在线秒数，第 14 列 `kind` 为 `charge` 或 `discharge`。 |
+| `session-state.json`、`cycle-state.json` | 进行中的会话及周期，用于重启恢复。充电起点与编号成对保存，旧快照通过 `migrate-cycles.ps1 -Mode state` 离线迁移。 |
 | `backups/weekly-YYYY-MM-DD/` | 每隔至少 7 天快照一次，保留最近 6 份。包含已有账本、状态文件及不含临时参数覆盖的配置。 |
 | `backups/monthly-YYYY-MM/` | 已结束自然日的采样文件，保留本月及前 11 个月。 |
 

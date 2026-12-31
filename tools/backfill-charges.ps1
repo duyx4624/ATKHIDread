@@ -1,6 +1,7 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
   从 history-*.csv 的 wired 段回填充电周期，并把 cycles.csv 重排成连续顺序。
+  只接受 14 列账本。旧账本先运行 migrate-cycles.ps1 -Mode fill。
 
   用法（先 -DryRun 看要写什么）：
     pwsh tools\backfill-charges.ps1 -DryRun
@@ -146,18 +147,27 @@ $existing = New-Object System.Collections.Generic.List[object]
 foreach ($line in [IO.File]::ReadAllLines($cyclesPath, [Text.Encoding]::UTF8)) {
     if (-not $line.Trim()) { continue }
     $p = $line -split ','
-    if ($p[0] -eq 'cycle_id') { $header = $line; continue }
-    if ($p.Count -lt 12) { continue }
-    $su = 0
-    $eu = 0
-    if ($p[2] -match '^\d+$') { $su = [long]$p[2] }
-    if ($p[5] -match '^\d+$') { $eu = [long]$p[5] }
+    if ($p.Count -ne 14) { throw 'cycles.csv 必须为 14 列，请检查残行或先用 migrate-cycles.ps1 -Mode fill 迁移' }
+    if ($p[0] -ceq 'cycle_id') {
+        if ($header -or $existing.Count -or $p[12] -cne 'online_s' -or $p[13] -cne 'kind') {
+            throw 'cycles.csv 表头异常'
+        }
+        $header = $line
+        continue
+    }
+    if ($p[0] -notmatch '^\d+$' -or $p[2] -notmatch '^-?\d+$' -or $p[5] -notmatch '^-?\d+$' -or
+        [long]$p[5] -lt [long]$p[2] -or !$p[10].Trim() -or $p[13] -cnotin 'charge','discharge') {
+        throw 'cycles.csv 周期字段异常，已停止回填'
+    }
+    foreach ($col in 7,8,9,12) {
+        if ($p[$col] -notmatch '^\d+$' -or [long]$p[$col] -lt 0) { throw 'cycles.csv 时长字段异常' }
+    }
     $existing.Add([pscustomobject]@{
         Fields = $p
-        Start  = $su
-        End    = $eu
-        Kind   = $(if ($p.Count -ge 14) { $p[13] } else { 'discharge' })
-        OldId  = $(if ($p[0] -match '^\d+$') { [long]$p[0] } else { 0 })
+        Start  = [long]$p[2]
+        End    = [long]$p[5]
+        Kind   = $p[13]
+        OldId  = [long]$p[0]
     })
 }
 $existingChargeStarts = @($existing | Where-Object { $_.Kind -eq 'charge' } | ForEach-Object { $_.Start })
@@ -244,6 +254,10 @@ $chargeNew = $null
 $nextId = $n + 1
 if (Test-Path $statePath) {
     $state = Get-Content $statePath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($null -eq $state -or $state.PSObject.Properties['charge_started_unix'] -or
+        (($null -eq $state.charge_id) -ne ($null -eq $state.charge_start_unix))) {
+        throw '请检查周期快照，旧快照先用 migrate-cycles.ps1 -Mode state 迁移'
+    }
     if ($null -ne $state.id -and [long]$state.id -gt 0) {
         $curNew = $nextId
         $nextId++

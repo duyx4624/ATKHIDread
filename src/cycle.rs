@@ -10,7 +10,7 @@
 //! 才落盘，但记录的结束时间仍是插线时刻。这样不必事后回滚已写的 CSV。
 //! 充电周期在拔线那一刻落盘——它与放电周期的起点共用同一次跳变，不需要第二次确认。
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{DateTime, Local};
 use serde_json::{json, Value};
 
@@ -24,7 +24,7 @@ struct PendingEdge {
     level: u8,
 }
 
-/// 周期类型。落盘为 CSV 第 14 列，旧行没有这一列，按放电处理。
+/// 周期类型，写入 CSV 第 14 列 kind。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Discharge,
@@ -57,9 +57,12 @@ struct Current {
 }
 
 impl Current {
-    /// 到 `end` 为止的墙钟秒数；`end` 早于起点时按 0 处理。
-    fn elapsed_s(&self, end: DateTime<Local>) -> i64 {
-        (end.max(self.start_at) - self.start_at).num_seconds().max(0)
+    /// 统计与快照、账本统一按两端 Unix 秒相减。旧快照可能同时把短失败
+    /// 算入在线和离线，输出时优先保留原先计入的在线时长。
+    fn times_at(&self, end: DateTime<Local>) -> (i64, i64, i64) {
+        let elapsed = (end.timestamp() - self.start_at.timestamp()).max(0);
+        let online = self.online_s.min(elapsed);
+        (elapsed, online, self.offline_s.min(elapsed - online))
     }
 }
 
@@ -129,10 +132,50 @@ impl CycleStore {
     }
 
     pub fn try_load(cfg: &Config) -> Result<Self> {
-        // 状态文件可能丢（手工删除/异常退出），用 CSV 里的最大 id 兜底，避免重号。
-        // 同时拿到已入账的 id 集合：用来对账，防止"写完 CSV 没来得及更新状态"
-        // 的那条在重启后被当成进行中重新归档一次（审查 P1-02）。
-        let (next_id, archived) = Self::csv_ids(cfg)?;
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct State {
+            #[serde(rename = "start_at")]
+            _start_at: Option<String>,
+            id: Option<u64>,
+            start_unix: Option<i64>,
+            start_level: Option<u8>,
+            quality: Option<String>,
+            offline_s: Option<i64>,
+            online_s: Option<i64>,
+            charge_min: Option<i64>,
+            charge_id: Option<u64>,
+            charge_start_unix: Option<i64>,
+            charge_start_level: Option<u8>,
+            charge_quality: Option<String>,
+            charge_offline_s: Option<i64>,
+            charge_online_s: Option<i64>,
+            last_seen_unix: Option<i64>,
+            last_wired: Option<bool>,
+            last_unwired_level: Option<u8>,
+            pending_at_unix: Option<i64>,
+            pending_level: Option<u8>,
+            pending_credit_s: Option<i64>,
+            pending_charge_min: Option<i64>,
+            pending_edge_at_unix: Option<i64>,
+            pending_edge_level: Option<u8>,
+        }
+        let path = cfg.cycle_state_path();
+        let state = util::read_json_file::<State>(&path)
+            .with_context(|| format!("请检查 {}，旧快照请先用 migrate-cycles.ps1 -Mode state 迁移", path.display()))?;
+        // 若快照明确记录同一 ID 的类型，必须与账本一致。
+        let (next_id, archived) = util::ledger_ids(&cfg.cycles_path(), "cycle_id", |row| {
+            if !Self::valid_row(row) {
+                return false;
+            }
+            if let (Some(v), Ok(id)) = (&state, row[0].parse::<u64>()) {
+                let charge = row[13] == "charge";
+                if (v.charge_id == Some(id) && !charge) || (v.id == Some(id) && charge) {
+                    return false;
+                }
+            }
+            true
+        }).context("周期账本需为 14 列，请检查残行；旧账本请先用 migrate-cycles.ps1 迁移")?;
         let mut store = Self {
             current: None,
             charge: None,
@@ -148,107 +191,76 @@ impl CycleStore {
             pending_charge_min: None,
             pending_edge: None,
         };
-
-        // BOM 容忍：迁移脚本旧版用 PowerShell 的 Set-Content -Encoding UTF8 写过
-        // 带 BOM 的快照，直接喂 serde 会让整份状态被忽略（审查 P1-05）
-        let Some(v) = util::read_json_file(&cfg.cycle_state_path()) else {
+        let Some(v) = state else {
             return Ok(store);
         };
-
-        if let Some(start_unix) = v.get("start_unix").and_then(Value::as_i64) {
-            if let Some(at) = DateTime::from_timestamp(start_unix, 0).map(|t| t.with_timezone(&Local))
-            {
-                let id = v.get("id").and_then(Value::as_u64).unwrap_or(1);
-                store.next_id = store.next_id.max(id + 1);
-                if !archived.contains(&id) {
-                    store.current = Some(Current {
-                        id,
-                        kind: Kind::Discharge,
-                        start_at: at,
-                        start_level: v
-                            .get("start_level")
-                            .and_then(Value::as_u64)
-                            .map(|x| x as u8),
-                        quality: v
-                            .get("quality")
-                            .and_then(Value::as_str)
-                            .unwrap_or("partial")
-                            .to_string(),
-                        offline_s: v.get("offline_s").and_then(Value::as_i64).unwrap_or(0),
-                        online_s: v.get("online_s").and_then(Value::as_i64).unwrap_or(0),
-                        charge_min: v.get("charge_min").and_then(Value::as_i64).unwrap_or(0),
-                    });
-                }
+        let time = |ts| DateTime::from_timestamp(ts, 0)
+            .map(|t| t.with_timezone(&Local))
+            .with_context(|| format!("周期时间戳无效：{}", path.display()));
+        let charge_start = v.charge_start_unix;
+        anyhow::ensure!(
+            v.id.is_some() == v.start_unix.is_some()
+                && v.charge_id.is_some() == charge_start.is_some()
+                && (charge_start.is_none() || v.last_wired.is_some())
+                && v.pending_at_unix.is_some() == v.pending_level.is_some()
+                && v.pending_edge_at_unix.is_some() == v.pending_edge_level.is_some()
+                && (v.start_unix.is_some() || charge_start.is_some() || v.last_wired.is_some()
+                    || v.pending_edge_at_unix.is_some() || v.pending_charge_min.is_some()),
+            "周期状态字段不完整：{}", path.display()
+        );
+        anyhow::ensure!(
+            [v.online_s, v.offline_s, v.charge_online_s, v.charge_offline_s, v.charge_min,
+             v.pending_credit_s, v.pending_charge_min].into_iter().flatten().all(|n| n >= 0),
+            "周期时长不能为负：{}", path.display()
+        );
+        // quality 将直接写入无转义的 CSV，不能携带分隔符或换行。
+        for quality in [v.quality.as_deref(), v.charge_quality.as_deref()].into_iter().flatten() {
+            anyhow::ensure!(!quality.trim().is_empty() && !quality.contains([',', '\r', '\n']),
+                "周期质量字段无效：{}", path.display());
+        }
+        if let (Some(id), Some(start)) = (v.id, v.start_unix) {
+            let start_at = time(start)?;
+            store.next_id = store.next_id.max(id.checked_add(1).context("周期 ID 已用尽")?);
+            if !archived.contains(&id) {
+                store.current = Some(Current {
+                    id,
+                    kind: Kind::Discharge,
+                    start_at,
+                    start_level: v.start_level,
+                    quality: v.quality.unwrap_or_else(|| "partial".into()),
+                    offline_s: v.offline_s.unwrap_or(0),
+                    online_s: v.online_s.unwrap_or(0),
+                    charge_min: v.charge_min.unwrap_or(0),
+                });
             }
         }
-
-        // 充电周期：0.2.9 起有独立 id 与起点电量；旧状态只有 charge_started_unix，
-        // 只能把起点记成第一次观测（quality=estimated），不能凭空补一个电量
-        let charge_start = ts_field(&v, "charge_start_unix")
-            .or_else(|| ts_field(&v, "charge_started_unix"));
-        if let Some(at) = charge_start {
-            let id = v
-                .get("charge_id")
-                .and_then(Value::as_u64)
-                .unwrap_or(store.next_id);
-            store.next_id = store.next_id.max(id + 1);
+        if let (Some(id), Some(start)) = (v.charge_id, charge_start) {
+            let start_at = time(start)?;
+            store.next_id = store.next_id.max(id.checked_add(1).context("周期 ID 已用尽")?);
             if !archived.contains(&id) {
                 store.charge = Some(Current {
                     id,
                     kind: Kind::Charge,
-                    start_at: at,
-                    start_level: v
-                        .get("charge_start_level")
-                        .and_then(Value::as_u64)
-                        .map(|x| x as u8),
-                    quality: v
-                        .get("charge_quality")
-                        .and_then(Value::as_str)
-                        .unwrap_or("estimated")
-                        .to_string(),
-                    offline_s: v.get("charge_offline_s").and_then(Value::as_i64).unwrap_or(0),
-                    online_s: v.get("charge_online_s").and_then(Value::as_i64).unwrap_or(0),
+                    start_at,
+                    start_level: v.charge_start_level,
+                    quality: v.charge_quality.unwrap_or_else(|| "estimated".into()),
+                    offline_s: v.charge_offline_s.unwrap_or(0),
+                    online_s: v.charge_online_s.unwrap_or(0),
                     charge_min: 0,
                 });
             }
         }
 
-        // 这几项决定"重启后能不能续上充电计时/插线确认/失联收尾"
-        store.last_online = ts_field(&v, "last_seen_unix");
-        store.last_wired = v.get("last_wired").and_then(Value::as_bool);
-        store.last_unwired_level = v
-            .get("last_unwired_level")
-            .and_then(Value::as_u64)
-            .map(|x| x as u8);
-        // 状态自相矛盾（已拔线却还留着充电周期）：多半是上次在写盘中途退出，丢弃
-        if store.last_wired == Some(false) {
-            store.charge = None;
+        store.last_online = v.last_seen_unix.map(time).transpose()?;
+        store.last_wired = v.last_wired;
+        store.last_unwired_level = v.last_unwired_level;
+        if let (Some(ts), Some(level)) = (v.pending_at_unix, v.pending_level) {
+            store.pending_end = Some(PendingEnd { at: time(ts)?, level });
         }
-        if let Some(p_at) = ts_field(&v, "pending_at_unix") {
-            store.pending_end = Some(PendingEnd {
-                at: p_at,
-                level: v.get("pending_level").and_then(Value::as_u64).unwrap_or(0) as u8,
-            });
-        }
-
-        // 待重放事务：拔线边沿、待归属在线秒数、充电已入账但尚未开出放电的分钟数。
-        // 0.2.13 之前这些只在内存里，进程在归档失败后退出就会丢掉边沿与分钟数。
-        store.pending_credit_s = v
-            .get("pending_credit_s")
-            .and_then(Value::as_i64)
-            .unwrap_or(0)
-            .max(0);
-        store.pending_charge_min = v
-            .get("pending_charge_min")
-            .and_then(Value::as_i64);
-        if let Some(e_at) = ts_field(&v, "pending_edge_at_unix") {
-            store.pending_edge = Some(PendingEdge {
-                at: e_at,
-                level: v
-                    .get("pending_edge_level")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0) as u8,
-            });
+        store.pending_credit_s = v.pending_credit_s.unwrap_or(0);
+        store.pending_charge_min = v.pending_charge_min;
+        if let (Some(ts), Some(level)) = (v.pending_edge_at_unix, v.pending_edge_level) {
+            store.pending_edge = Some(PendingEdge { at: time(ts)?, level });
         }
         // 状态自相矛盾（已拔线却还留着充电周期或未消费的边沿）：多半是上次在写盘中途退出。
         // 边沿已经完成收尾时，快照可能是 open 内部写下的：把待归属秒数补给新周期，
@@ -269,20 +281,21 @@ impl CycleStore {
         Ok(store)
     }
 
-    /// 已入账的最大 id + 全部 id（只读一次 CSV）。
-    fn csv_ids(cfg: &Config) -> Result<(u64, std::collections::HashSet<u64>)> {
-        let mut max = 0u64;
-        let mut ids = std::collections::HashSet::new();
-        for r in util::try_read_rows(&cfg.cycles_path())? {
-            if r.is_empty() || r[0] == "cycle_id" {
-                continue;
-            }
-            if let Ok(id) = r[0].parse::<u64>() {
-                max = max.max(id);
-                ids.insert(id);
-            }
+    pub(crate) fn valid_row(r: &[String]) -> bool {
+        if r.len() != 14 {
+            return false;
         }
-        Ok((max + 1, ids))
+        if r[0] == "cycle_id" {
+            return r[12] == "online_s" && r[13] == "kind";
+        }
+        let time = |s: &str| DateTime::from_timestamp(s.parse().ok()?, 0);
+        let duration = |s: &String| s.parse::<i64>().is_ok_and(|n| n >= 0);
+        r[0].parse::<u64>().is_ok()
+            && matches!((time(&r[2]), time(&r[5])), (Some(a), Some(b)) if a <= b)
+            && r[7..10].iter().all(duration)
+            && !r[10].is_empty()
+            && duration(&r[12])
+            && matches!(r[13].as_str(), "charge" | "discharge")
     }
 
     /// 落盘完整状态（周期 + 插线确认进度）。
@@ -319,8 +332,7 @@ impl CycleStore {
         if let Some(c) = &self.charge {
             v["charge_id"] = json!(c.id);
             v["charge_start_unix"] = json!(util::unix(c.start_at));
-            // 字段名与旧版的 charge_started_unix 区分：旧版只有一个时间戳，
-            // 新版是一整个周期对象，读的时候优先认新名
+            // 起点电量未知时写 null。
             v["charge_start_level"] = json!(c.start_level);
             v["charge_quality"] = json!(c.quality);
             v["charge_offline_s"] = json!(c.offline_s);
@@ -357,8 +369,7 @@ impl CycleStore {
             Some(c) => {
                 // 已经插线但还在防抖窗口内：时长冻结在插线时刻，别让数字继续空涨
                 let end = self.pending_end.as_ref().map(|p| p.at).unwrap_or(now);
-                let d = c.elapsed_s(end);
-                let online = c.online_s.min(d);
+                let (d, online, offline) = c.times_at(end);
                 json!({
                     "start_at": util::rfc3339(c.start_at),
                     "elapsed_s": d,
@@ -368,7 +379,7 @@ impl CycleStore {
                     // 插线那一刻的电量；周期没结束时为 null，前端据此决定是否显示箭头
                     "end_level": self.pending_end.as_ref().map(|p| p.level),
                     "quality": c.quality,
-                    "offline_s": c.offline_s,
+                    "offline_s": offline,
                     "online_s": online,
                     "online_text": util::hours_text(online),
                     "pending": self.pending_end.is_some(),
@@ -383,15 +394,14 @@ impl CycleStore {
     pub fn charge_json(&self, now: DateTime<Local>) -> Value {
         match &self.charge {
             Some(c) => {
-                let d = c.elapsed_s(now);
-                let online = c.online_s.min(d);
+                let (d, online, offline) = c.times_at(now);
                 json!({
                     "start_at": util::rfc3339(c.start_at),
                     "elapsed_s": d,
                     "elapsed_text": util::dur_text(d),
                     "start_level": c.start_level,
                     "quality": c.quality,
-                    "offline_s": c.offline_s,
+                    "offline_s": offline,
                     "online_s": online,
                     "online_text": util::hours_text(online),
                 })
@@ -417,13 +427,13 @@ impl CycleStore {
                 if !wired && rise.is_some_and(|v| v >= RECHARGE_RISE) {
                     self.close(cfg, last, None, "unknown_end", "possible_recharge")?;
                 } else {
-                    c.offline_s += (at - last).num_seconds();
+                    c.offline_s += at.timestamp() - last.timestamp();
                 }
             }
             self.offline_since = None;
             self.dirty = true;
         }
-        // 兼容旧版超时归档后只剩 last_wired 的快照。
+        // 超时归档或账本对账后已无周期，不能沿用收尾前的连线状态。
         if self.current.is_none()
             && self.charge.is_none()
             && self.pending_edge.is_none()
@@ -460,13 +470,12 @@ impl CycleStore {
             .unwrap_or(true);
         let mut jitter = false;
         if !pending_expired && !wired {
-            // 窗口内又拔了：撤销收尾，放电周期继续；没撑过窗口的充电一并丢弃
+            // 撤销插线时把临时充电已经结算的时间归还放电。本拍间隔由 ③ 单独结算。
             self.pending_end = None;
             jitter = true;
-            if let Some(ch) = &self.charge {
-                if (at - ch.start_at).num_seconds() < grace_s {
-                    self.charge = None;
-                }
+            if let (Some(c), Some(ch)) = (&mut self.current, self.charge.take()) {
+                c.online_s += ch.online_s;
+                c.offline_s += ch.offline_s;
             }
         }
 
@@ -486,15 +495,9 @@ impl CycleStore {
             (None, _) => None,
         };
         // 边沿之前那段归旧周期（没有边沿时就是整段）
+        let offline_since = self.offline_since.take();
         if let Some(p) = prev_seen {
-            self.credit_online(p, split.unwrap_or(at), cap);
-        }
-        // 失联期间没应答的秒数归边沿之前的周期：必须在结算前入账，
-        // 否则拔线边沿开出新放电后，充电期间的失联会被算到新放电头上
-        if let Some(t) = self.offline_since.take() {
-            if let Some(c) = self.active_mut() {
-                c.offline_s += (at - t).num_seconds().max(0);
-            }
+            self.credit_interval(p, split.unwrap_or(at), cap, offline_since);
         }
 
         // ④ 按发生顺序补完遗留边沿：先收尾那段放电，再收尾充电、开出新放电。
@@ -504,8 +507,11 @@ impl CycleStore {
         // 边沿之后的这段：新周期已经开出来就直接记，还没开出来就先攒着
         if let (Some(_), Some(from)) = (prev_seen, split) {
             match &settled {
-                Ok(()) => self.credit_online(from, at, cap),
-                Err(_) => self.accrue_online(from, at, cap),
+                Ok(()) => self.credit_interval(from, at, cap, offline_since),
+                Err(_) if (at - from).num_seconds() <= cap => {
+                    self.pending_credit_s += at.timestamp() - from.timestamp();
+                }
+                Err(_) => {}
             }
         }
         if let Err(e) = settled {
@@ -537,19 +543,8 @@ impl CycleStore {
         }
 
         // ⑥ 服务晚于拔线启动：没有进行中的周期只能记一个估计起点。
-        // 若状态里还留着充电周期（旧版状态没有 last_wired），先按拔线收尾
-        if prev.is_none() && !wired {
-            if self.charge.is_some() {
-                let charge_min = self.close_charge(cfg, at, Some(level), "", "unplugged")?;
-                if self.current.is_none() {
-                    self.open(cfg, at, level, quality_for(cfg, level), charge_min)?;
-                } else {
-                    // 没有新开放电周期承接这段时长，别留给后面某次拔线
-                    self.pending_charge_min = None;
-                }
-            } else if self.current.is_none() {
-                self.open(cfg, at, level, "estimated", 0)?;
-            }
+        if prev.is_none() && !wired && self.current.is_none() {
+            self.open(cfg, at, level, "estimated", 0)?;
         }
 
         // ⑦ 跳变推进 + 落盘。`dirty` 记住"内存已经变了但还没写出去"：
@@ -639,26 +634,22 @@ impl CycleStore {
         self.next_id += 1;
     }
 
-    /// 先攒下 [from, to) 这段在线时间，等新周期开出来再归属。
-    ///
-    /// 与 `credit_online` 同样的上限：超过两拍的间隔意味着中间休眠过，不算使用。
-    fn accrue_online(&mut self, from: DateTime<Local>, to: DateTime<Local>, cap: i64) {
-        let step = (to - from).num_seconds();
-        if step > 0 && step <= cap {
-            self.pending_credit_s += step;
-        }
-    }
-
-    /// 只把 [from, to) 这段时间记到当前活跃的周期上。
-    ///
-    /// 间隔超过两拍说明中间休眠过，不算使用；宁少不多。
-    fn credit_online(&mut self, from: DateTime<Local>, to: DateTime<Local>, cap: i64) {
-        let step = (to - from).num_seconds();
-        if step <= 0 || step > cap {
+    /// 两拍上限内视为连续在线；超过上限只从首次失败起算离线。
+    /// 按两端的整秒相减，让相邻间隔共用同一边界，避免每拍都截掉小数。
+    fn credit_interval(
+        &mut self,
+        from: DateTime<Local>,
+        to: DateTime<Local>,
+        cap: i64,
+        offline_since: Option<DateTime<Local>>,
+    ) {
+        let Some(c) = self.active_mut() else {
             return;
-        }
-        if let Some(c) = self.active_mut() {
-            c.online_s += step;
+        };
+        if (to - from).num_seconds() <= cap {
+            c.online_s += (to.timestamp() - from.timestamp()).max(0);
+        } else if let Some(t) = offline_since {
+            c.offline_s += (to.timestamp() - t.max(from).timestamp()).max(0);
         }
     }
 
@@ -764,7 +755,7 @@ impl CycleStore {
         let end = at.max(c.start_at);
 
         // 太短的插拔不配占一行：连续插拔不该在历史里留下碎渣
-        if c.elapsed_s(end) < cfg.cycle_debounce_min as i64 * 60 {
+        if (end - c.start_at).num_seconds() < cfg.cycle_debounce_min as i64 * 60 {
             self.persist(cfg)?;
             return Ok(());
         }
@@ -775,7 +766,7 @@ impl CycleStore {
             forced_quality.to_string()
         };
         let line = row_line(&c, end, end_level, &quality, note);
-        if let Err(e) = util::append_line(&cfg.cycles_path(), &line) {
+        if let Err(e) = util::append_record(&cfg.cycles_path(), &line, Self::valid_row) {
             self.current = Some(c);
             return Err(e);
         }
@@ -797,7 +788,7 @@ impl CycleStore {
             return Ok(self.pending_charge_min.unwrap_or(0));
         };
         let end = at.max(c.start_at);
-        let duration = c.elapsed_s(end);
+        let duration = (end - c.start_at).num_seconds();
 
         if duration < cfg.cycle_debounce_min as i64 * 60 {
             // 丢弃也要落盘：否则状态文件里还留着这条，重启后又被当成进行中
@@ -822,7 +813,7 @@ impl CycleStore {
         };
 
         let line = row_line(&c, end, end_level, &quality, note);
-        if let Err(e) = util::append_line(&cfg.cycles_path(), &line) {
+        if let Err(e) = util::append_record(&cfg.cycles_path(), &line, Self::valid_row) {
             self.charge = Some(c);
             return Err(e);
         }
@@ -852,23 +843,19 @@ impl CycleStore {
     pub fn history_from(rows: &[Vec<String>], limit: usize) -> Vec<Value> {
         let mut items: Vec<(i64, Value)> = rows
             .iter()
-            .filter(|r| r.len() >= 12 && r[0] != "cycle_id")
+            .filter(|r| Self::valid_row(r) && r[0] != "cycle_id")
             .filter_map(|r| {
                 let duration = r[7].parse::<i64>().ok()?;
-                // 排序键：结束时刻。旧数据缺失时退回 0，不丢行
-                let end_unix = r[5].parse::<i64>().unwrap_or(0);
-                // 旧数据没有第 13 列，按 0 处理；没有第 14 列，按放电处理
-                let recorded = r.get(12).and_then(|s| s.parse::<i64>().ok());
-                let online = recorded.unwrap_or(0);
-                let kind = r.get(13).map(|s| s.as_str()).unwrap_or("discharge");
+                let end_unix = r[5].parse::<i64>().ok()?;
+                let online = r[12].parse::<i64>().ok()?;
                 Some((
                     end_unix,
                     json!({
                         "cycle_id": r[0].parse::<u64>().ok()?,
-                        "kind": kind,
+                        "kind": r[13],
                         "start_at": r[1],
                         "start_unix": r[2].parse::<i64>().ok(),
-                        "end_unix": r[5].parse::<i64>().ok(),
+                        "end_unix": end_unix,
                         "end_at": r[4],
                         "start_level": r[3].parse::<u8>().ok(),
                         "end_level": r[6].parse::<u8>().ok(),
@@ -876,7 +863,7 @@ impl CycleStore {
                         "duration_text": util::dur_text(duration),
                         "offline_s": r[8].parse::<i64>().unwrap_or(0),
                         "online_s": online,
-                        "online_recorded": recorded.is_some(),
+                        "online_recorded": true,
                         "online_text": util::hours_text(online),
                         "charge_min": r[9].parse::<i64>().unwrap_or(0),
                         "quality": r[10],
@@ -907,12 +894,12 @@ impl CycleStore {
         // 不能拿文件末尾当时间末尾
         let mut items: Vec<(i64, i64)> = rows
             .iter()
-            .filter(|r| r.len() >= 12 && r[0] != "cycle_id")
-            .filter(|r| r.get(13).map(|k| k != "charge").unwrap_or(true))
-            // charged_estimated 是旧版本留下的满电估计起点，仍然按满电看待
+            .filter(|r| Self::valid_row(r) && r[0] != "cycle_id")
+            .filter(|r| r[13] == "discharge")
+            // 满电时长统计包含估算的满电起点，续航折算仍只使用实测样本。
             .filter(|r| r[10] == "charged" || r[10] == "charged_estimated")
             .filter_map(|r| {
-                let end_unix = r[5].parse::<i64>().unwrap_or(0);
+                let end_unix = r[5].parse::<i64>().ok()?;
                 Some((end_unix, r[7].parse::<i64>().ok()?))
             })
             .collect();
@@ -937,7 +924,7 @@ impl CycleStore {
     }
 }
 
-/// 一行 CSV。第 14 列 kind 是后加的，前 13 列的列位保持不变，旧数据照常解析。
+/// 周期 CSV 固定 14 列，末两列为 online_s、kind。
 fn row_line(
     c: &Current,
     end: DateTime<Local>,
@@ -948,6 +935,7 @@ fn row_line(
     // 电量不可知时留空：写 0 会被误读成"真的耗到 0%"
     let start_level = c.start_level.map(|v| v.to_string()).unwrap_or_default();
     let end_level = end_level.map(|v| v.to_string()).unwrap_or_default();
+    let (elapsed, online, offline) = c.times_at(end);
     format!(
         "{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
         c.id,
@@ -957,12 +945,12 @@ fn row_line(
         util::rfc3339(end),
         util::unix(end),
         end_level,
-        c.elapsed_s(end),
-        c.offline_s,
+        elapsed,
+        offline,
         c.charge_min,
         quality,
         note,
-        c.online_s,
+        online,
         c.kind.as_str(),
     )
 }
@@ -973,13 +961,6 @@ fn quality_for(cfg: &Config, level: u8) -> &'static str {
     } else {
         "partial"
     }
-}
-
-fn ts_field(v: &Value, key: &str) -> Option<DateTime<Local>> {
-    v.get(key)
-        .and_then(Value::as_i64)
-        .and_then(|s| DateTime::from_timestamp(s, 0))
-        .map(|t| t.with_timezone(&Local))
 }
 
 #[cfg(test)]
@@ -1000,12 +981,12 @@ mod tests {
         Local.with_ymd_and_hms(2026, 11, 18, h, m, 0).unwrap()
     }
 
-    /// 按类型取行；旧行没有 kind 列，视为放电
+    /// 按类型取行。
     fn rows(c: &Config, kind: &str) -> Vec<Vec<String>> {
         util::read_rows(&c.cycles_path())
             .into_iter()
             .filter(|r| !r.is_empty() && r[0] != "cycle_id")
-            .filter(|r| r.get(13).map(|k| k == kind).unwrap_or(kind == "discharge"))
+            .filter(|r| r[13] == kind)
             .collect()
     }
 
@@ -1237,14 +1218,29 @@ mod tests {
     }
 
     #[test]
-    fn legacy_charge_started_state_still_loads() {
-        let c = cfg("legacy-charge");
-        // 0.2.8 的状态文件只有 charge_started_unix，没有 id / 起点电量
-        let v = json!({
-            "last_seen_unix": util::unix(t(9, 0)),
-            "charge_started_unix": util::unix(t(9, 0)),
-        });
-        util::write_json_atomic(&c.cycle_state_path(), &v).unwrap();
+    fn old_charge_state_requires_offline_migration() {
+        let c = cfg("old-charge");
+        for state in [
+            json!({"charge_started_unix": 100, "last_wired": true}),
+            json!({"charge_started_unix": 100, "id": 1, "start_unix": 50}),
+            json!({"charge_start_unix": 100, "last_wired": true}),
+        ] {
+            util::write_json_atomic(&c.cycle_state_path(), &state).unwrap();
+            let before = std::fs::read(c.cycle_state_path()).unwrap();
+            assert!(CycleStore::try_load(&c).is_err());
+            assert_eq!(std::fs::read(c.cycle_state_path()).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn migrated_charge_can_close_without_start_level() {
+        let c = cfg("migrated-charge");
+        util::write_json_atomic(&c.cycle_state_path(), &json!({
+            "last_seen_unix": util::unix(t(9, 0)), "last_wired": true,
+            "charge_id": 1, "charge_start_unix": util::unix(t(9, 0)),
+            "charge_start_level": null, "charge_quality": "estimated",
+            "charge_online_s": 0, "charge_offline_s": 0,
+        })).unwrap();
 
         let mut s = CycleStore::load(&c);
         let ch = s.charge_json(t(9, 30));
@@ -1325,7 +1321,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_closed_state_starts_estimated_discharge() {
+    fn closed_state_starts_estimated_discharge() {
         let c = cfg("legacy-closed");
         util::write_json_atomic(&c.cycle_state_path(), &json!({
             "last_wired": false, "last_unwired_level": 85,
@@ -1436,6 +1432,81 @@ mod tests {
             330,
             "重启后至少要保住最后一次落盘的在线时长，不能归零"
         );
+    }
+
+    #[test]
+    fn short_failure_is_counted_only_once() {
+        let c = cfg("short-failure");
+        let mut s = CycleStore::load(&c);
+        let at = |seconds| t(9, 0) + ChronoDuration::seconds(seconds);
+        s.on_sample(&c, at(0), 60, false).unwrap();
+        s.on_offline(&c, at(60)).unwrap();
+        s.on_sample(&c, at(90), 60, false).unwrap();
+        let cur = s.current.as_ref().unwrap();
+        assert_eq!((cur.online_s, cur.offline_s), (90, 0));
+
+        // 超出连续在线上限后，从首次失败算离线，恢复时插线也只记给放电。
+        s.on_offline(&c, at(150)).unwrap();
+        s.on_offline(&c, at(180)).unwrap();
+        s.on_sample(&c, at(300), 60, true).unwrap();
+        s.on_sample(&c, at(600), 60, true).unwrap();
+        let discharge = rows(&c, "discharge");
+        assert_eq!(discharge[0][12], "90");
+        assert_eq!(discharge[0][8], "150");
+        assert_eq!(s.charge.as_ref().unwrap().offline_s, 0);
+    }
+
+    #[test]
+    fn cancelled_plugs_return_time_once_even_across_restart() {
+        let mut c = cfg("jitter-credit");
+        let mut s = CycleStore::load(&c);
+        for minute in 0..=17 {
+            let wired = (6..10).contains(&minute) || (11..17).contains(&minute);
+            s.on_sample(&c, t(9, minute), 60, wired).unwrap();
+            if minute == 10 || minute == 17 {
+                let cur = s.current.as_ref().unwrap();
+                assert_eq!((cur.online_s, cur.offline_s), (minute as i64 * 60, 0));
+                assert!(s.charge.is_none());
+            }
+            // 第二次插线让防抖跨过 5 分钟定时快照，从该快照恢复。
+            if minute == 10 {
+                c.cycle_debounce_min = 7;
+            }
+            if minute == 16 {
+                s = CycleStore::load(&c);
+            }
+        }
+        assert!(util::read_rows(&c.cycles_path()).is_empty());
+    }
+
+    #[test]
+    fn cancelled_plug_returns_only_observed_time() {
+        let c = cfg("jitter-offline");
+        let mut s = CycleStore::load(&c);
+        let at = |seconds| t(9, 0) + ChronoDuration::seconds(seconds);
+        s.on_sample(&c, at(0), 60, false).unwrap();
+        s.on_sample(&c, at(60), 60, true).unwrap();
+        s.on_offline(&c, at(90)).unwrap();
+        s.on_sample(&c, at(210), 60, true).unwrap();
+        s.on_sample(&c, at(240), 60, false).unwrap();
+        let cur = s.current.as_ref().unwrap();
+        assert_eq!((cur.online_s, cur.offline_s), (90, 120));
+    }
+
+    #[test]
+    fn fractional_ticks_use_the_same_seconds_as_cycle_endpoints() {
+        let c = cfg("fractional-credit");
+        let mut s = CycleStore::load(&c);
+        let start = t(9, 0) + ChronoDuration::milliseconds(750);
+        for step in 0..=16 {
+            let at = start + ChronoDuration::milliseconds(step * 600499 / 16);
+            s.on_sample(&c, at, 60, step == 16).unwrap();
+        }
+        s.on_sample(&c, t(9, 16), 60, true).unwrap();
+        let discharge = rows(&c, "discharge");
+        let row = &discharge[0];
+        assert_eq!(row[12], "601");
+        assert_eq!(row[12], row[7]);
     }
 
     #[test]
@@ -1555,23 +1626,20 @@ mod tests {
     }
 
     #[test]
-    fn old_rows_without_new_columns_still_parse() {
-        let c = cfg("old-csv");
-        util::append_line(
-            &c.cycles_path(),
-            "cycle_id,start_at,start_unix,start_level,end_at,end_unix,end_level,duration_s,offline_s,charge_min,quality,note",
-        )
-        .unwrap();
-        util::append_line(
-            &c.cycles_path(),
-            "1,x,0,100,y,0,20,36000,0,30,charged,plugged_in",
-        )
-        .unwrap();
-
-        let h = CycleStore::history(&c, 1);
-        assert_eq!(h[0]["online_recorded"], false);
-        assert_eq!(h[0]["online_s"], 0, "旧行没有第 13 列，按 0 处理");
-        assert_eq!(h[0]["kind"], "discharge", "旧行没有第 14 列，按放电处理");
+    fn short_or_extra_rows_are_excluded_from_every_cycle_query() {
+        let c = cfg("strict-columns");
+        for suffix in ["plugged_in", "plugged_in,3600", "plugged_in,,discharge",
+                       "plugged_in,3600,", "plugged_in,3600,discharge,extra"] {
+            let line = format!("1,x,100,100,y,3700,20,3600,0,30,charged,{suffix}");
+            std::fs::write(c.cycles_path(), &line).unwrap();
+            assert!(CycleStore::try_load(&c).is_err());
+            assert!(CycleStore::history(&c, 1).is_empty());
+            assert!(CycleStore::stats(&c).is_null());
+            let rows = util::read_rows(&c.cycles_path());
+            assert_eq!(crate::insights::summarize(&rows, None)["samples"], 0);
+            assert!(crate::history::cycle(&c, 1, 100).is_none());
+            assert_eq!(std::fs::read_to_string(c.cycles_path()).unwrap(), line);
+        }
     }
 
     /// 上一段放电收尾失败时，本拍的拔线边沿不能跟着一起丢：磁盘恢复后要用
@@ -1914,7 +1982,108 @@ mod tests {
         );
     }
 
-    /// 审查 P1-02：状态文件里的 id 若已在 CSV 中，不再恢复成进行中。
+    #[test]
+    fn recovery_requires_all_fourteen_columns() {
+        let c = cfg("broken-tail");
+        let state = br#"{"id":42,"start_unix":100,"start_level":80}"#;
+        std::fs::write(c.cycle_state_path(), state).unwrap();
+        for tail in ["42,2023-", "42,x,100,80,y,500,50,400,0,0,partial,plugged_in",
+                     "42,x,100,80,y,500,50,400,0,0,partial,plugged_in,60",
+                     "42,x,100,80,y,500,50,400,0,0,partial,plugged_in,60,disch"] {
+            std::fs::write(c.cycles_path(), tail).unwrap();
+            assert!(CycleStore::try_load(&c).is_err());
+            assert_eq!(std::fs::read(c.cycle_state_path()).unwrap(), state);
+            assert_eq!(std::fs::read_to_string(c.cycles_path()).unwrap(), tail);
+        }
+        std::fs::write(c.cycles_path(), "42,x,100,80,y,500,50,400,0,0,partial,plugged_in,60,discharge").unwrap();
+        for _ in 0..2 {
+            assert!(CycleStore::try_load(&c).unwrap().current.is_none());
+        }
+        assert_eq!(CycleStore::history(&c, 10).len(), 1);
+    }
+
+    #[test]
+    fn incomplete_cycle_fields_cannot_hide_active_snapshot() {
+        let c = cfg("partial-note");
+        let state = br#"{"id":42,"start_unix":100,"start_level":80,"online_s":300,"last_wired":false,"last_seen_unix":400}"#;
+        std::fs::write(c.cycle_state_path(), state).unwrap();
+        for suffix in ["partial,plug", "partial,no_rep", "backfill,hist", "full,unplugged,300",
+                       "partial,plugged_in,300,discharge,extra"] {
+            let line = format!("42,x,100,80,y,500,50,400,0,0,{suffix}");
+            std::fs::write(c.cycles_path(), &line).unwrap();
+            for _ in 0..2 {
+                assert!(CycleStore::try_load(&c).is_err(), "{suffix}");
+                assert_eq!(std::fs::read(c.cycle_state_path()).unwrap(), state);
+                assert_eq!(std::fs::read_to_string(c.cycles_path()).unwrap(), line);
+            }
+        }
+        std::fs::write(c.cycles_path(), "41,x,10,80,y,90,50,80,0,0,interrupted,plugged_in,60,discharge").unwrap();
+        let mut s = CycleStore::try_load(&c).unwrap();
+        assert_eq!(s.current.as_ref().unwrap().online_s, 300);
+        s.close(&c, t(9, 0), Some(50), "", "plugged_in").unwrap();
+        for _ in 0..2 {
+            std::fs::write(c.cycle_state_path(), state).unwrap();
+            assert!(CycleStore::try_load(&c).unwrap().current.is_none());
+            assert_eq!(CycleStore::history(&c, 10).len(), 2);
+        }
+    }
+
+    #[test]
+    fn complete_cycles_and_backfills_are_valid_without_final_newline() {
+        let c = cfg("legacy-notes");
+        for suffix in ["charged_estimated,,300,discharge", "partial,ok,300,discharge",
+                       "unknown_end,no_reply,300,discharge", "backfill,history,300,charge",
+                       "incomplete,plugged_in,300,discharge", "custom,plug,300,discharge"] {
+            let line = format!("42,x,100,80,y,500,50,400,0,0,{suffix}");
+            std::fs::write(c.cycles_path(), &line).unwrap();
+            assert_eq!(CycleStore::try_load(&c).unwrap().next_id, 43);
+            assert_eq!(CycleStore::history(&c, 1).len(), 1);
+            assert_eq!(std::fs::read_to_string(c.cycles_path()).unwrap(), line);
+        }
+    }
+
+    #[test]
+    fn charge_snapshot_needs_a_matching_charge_record() {
+        let c = cfg("missing-kind");
+        let state = br#"{"charge_id":42,"charge_start_unix":100,"last_wired":true}"#;
+        std::fs::write(c.cycle_state_path(), state).unwrap();
+        let prefix = "42,x,100,20,y,500,,400,0,0,unknown_end,no_reply,300";
+        std::fs::write(c.cycles_path(), prefix).unwrap();
+        assert!(CycleStore::try_load(&c).is_err());
+        assert_eq!(std::fs::read(c.cycle_state_path()).unwrap(), state);
+        std::fs::write(c.cycles_path(), format!("{prefix},charge")).unwrap();
+        assert!(CycleStore::try_load(&c).unwrap().charge.is_none());
+    }
+
+    #[test]
+    fn recovery_cycle_bad_state() {
+        let c = cfg("bad-state");
+        for bad in ["{bad", "{}", r#"{"id":42,"start_unix":"bad","last_wired":false}"#,
+                    r#"{"id":42,"start_unix":100,"quality":"bad,value"}"#,
+                    r#"{"id":42,"start_unix":100,"offline_s":-1}"#] {
+            std::fs::write(c.cycle_state_path(), bad).unwrap();
+            assert!(CycleStore::try_load(&c).is_err());
+            assert_eq!(std::fs::read_to_string(c.cycle_state_path()).unwrap(), bad);
+        }
+        std::fs::remove_file(c.cycle_state_path()).unwrap();
+        std::fs::create_dir(c.cycle_state_path()).unwrap();
+        assert!(CycleStore::try_load(&c).is_err());
+    }
+
+    #[test]
+    fn retry_does_not_duplicate_an_unterminated_record() {
+        let c = cfg("retry-tail");
+        let path = c.cycles_path();
+        let prefix = "42,x,100,80,y,500,50,400,0,0,partial,plugged_in,60";
+        let line = format!("{prefix},discharge");
+        std::fs::write(&path, prefix).unwrap();
+        assert!(util::append_record(&path, &line, CycleStore::valid_row).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), prefix);
+        std::fs::write(&path, &line).unwrap();
+        util::append_record(&path, &line, CycleStore::valid_row).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{line}\n"));
+    }
+
     #[test]
     fn restart_skips_already_archived_cycle() {
         let c = cfg("cycle-dedupe");

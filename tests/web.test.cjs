@@ -1,0 +1,151 @@
+// node --test tests/web.test.cjs。模拟表单、网络和时间，不连接实际服务。
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const fs = require('node:fs');
+const path = require('node:path');
+const script = name => fs.readFileSync(path.join(__dirname, '../web', name), 'utf8');
+const explore = script('explore.js');
+const index = script('index.js').split('const modal=')[0];
+
+test('自启状态未知时禁用控件，保存普通设置不提交关闭自启', async () => {
+  const auto = {type: 'checkbox', dataset: {key: 'autostart'}, labels: [{lastChild: {}}]};
+  const tray = {type: 'checkbox', dataset: {key: 'tray'}};
+  const ui = {save: {}, msg: {}, f: {addEventListener(k, fn) { this[k] = fn; }}};
+  let status, sent;
+  const page = vm.createContext({
+    document: {
+      querySelector: q => q.includes('autostart') ? auto : null,
+      getElementById: id => ui[id], querySelectorAll: () => [auto, tray], addEventListener() {}
+    },
+    AbortController, setTimeout, clearTimeout,
+    async fetch(url, options) {
+      assert.equal(url, '/api/config');
+      if (options.method === 'POST') sent = JSON.parse(options.body);
+      return {ok: true, json: async () => ({
+        ok: true, restarting: false, tray: true, autostart: status,
+        autostart_error: status === null ? '读取开机自启失败：拒绝访问' : null
+      })};
+    }
+  });
+  vm.runInContext(index, page);
+  page.toast = () => {};
+  for (status of [true, null, false]) {
+    await page.loadConfig();
+    assert.equal(auto.disabled, status === null);
+    assert.equal(auto.indeterminate, status === null);
+    assert.equal(auto.checked, status === true);
+    await ui.f.submit({preventDefault() {}});
+    if (status === null) {
+      assert.match(auto.labels[0].lastChild.textContent, /状态未知/);
+      assert.match(ui.msg.textContent, /拒绝访问/);
+      assert.deepEqual(sent, {tray: true});
+    } else {
+      assert.deepEqual(sent, {tray: true, autostart: status});
+    }
+  }
+});
+
+test('业务周日均包含已经开始的闲置日，排除未来日期', async () => {
+  const ui = {};
+  let week;
+  const page = vm.createContext({
+    document: {
+      getElementById: id => ui[id] ??= {addEventListener() {}},
+      querySelectorAll: () => [], addEventListener() {}
+    },
+    fetch: async url => ({json: async () => url === '/week' ? week : {days: [], stats: {}}})
+  });
+  vm.runInContext(explore + '\n' + index, page);
+  for (const fn of ['renderInsights', 'drawCurve', 'fitOn', 'renderDaily', 'drawWeek', 'hourLabel']) {
+    page[fn] = () => {};
+  }
+  const days = Array.from({length: 7}, (_, i) => ({
+    date: page.shiftDay('2026-12-21', i), total_s: i === 0 ? 25200 : 0
+  }));
+  for (const [time, count] of [
+    ['21T04:00', 1], ['22T03:59', 1], ['22T04:00', 2], ['24T12:00', 4], ['27T23:59', 7]
+  ]) {
+    const today = page.businessKey(new Date('2026-12-' + time));
+    week = {days, today, total_s: 25200, range: {}};
+    await page.loadPanels();
+    assert.ok(ui['week-sum'].textContent.includes('每天平均 ' + page.fmtDur(25200 / count)));
+    assert.equal(page.weekAverage(week), 25200 / count);
+  }
+  week = {days: days.map(d => ({...d, total_s: 0})), today: '2026-12-24', total_s: 0, range: {}};
+  await page.loadPanels();
+  assert.ok(ui['week-sum'].textContent.includes('每天平均 0m'));
+  assert.equal(page.weekAverage({days: [], today: '2026-12-21', total_s: 0}), 0);
+});
+
+const restart = {ok: true, restarting: true, started_unix: 100};
+async function submit(post, health = []) {
+  let now = 0, calls = 0, done = false;
+  const timers = new Map();
+  const ui = {save: {}, msg: {}, f: {addEventListener(event, fn) { this[event] = fn; }}};
+  const page = vm.createContext({
+    document: {getElementById: id => ui[id], querySelectorAll: () => [], addEventListener() {}},
+    AbortController, performance: {now: () => now},
+    setTimeout(fn, delay) { timers.set(fn, now + delay); return fn; },
+    clearTimeout: fn => timers.delete(fn),
+    async fetch(url, {signal}) {
+      const reply = url === '/api/config' ? post : health[calls++] ?? 'hang';
+      const hang = () => new Promise((_, reject) => {
+        signal?.addEventListener('abort', () => reject(signal.reason));
+      });
+      if (reply === 'hang') return hang();
+      if (reply === 'offline') throw new Error('offline');
+      return {ok: reply !== 503, json: reply === 'body' ? hang : async () => reply};
+    }
+  });
+  vm.runInContext(index, page);
+  page.toast = page.loadStatus = () => {};
+  const task = ui.f.submit({preventDefault() {}}).finally(() => { done = true; });
+  assert.equal(ui.save.disabled, true);
+  // 每次推进到最近的定时器，留出机会让 fetch 和 json 的微任务执行完。
+  while (!done) {
+    await new Promise(setImmediate);
+    if (done) break;
+    const first = [...timers].sort((a, b) => a[1] - b[1])[0];
+    assert.ok(first && first[1] <= 27000, '不能无限等待');
+    const [fn, at] = first;
+    timers.delete(fn);
+    now = at;
+    fn();
+  }
+  await task;
+  assert.equal(ui.save.disabled, false);
+  assert.equal(timers.size, 0);
+  return {calls, now, message: ui.msg.innerHTML || ui.msg.textContent};
+}
+
+test('保存超时和保存失败不轮询重启', async () => {
+  const stalled = await submit('hang');
+  assert.equal(stalled.now, 12000);
+  assert.equal(stalled.calls, 0);
+  assert.match(stalled.message, /可能已保存/);
+  assert.equal((await submit({ok: false, error: '无法监听'})).message, '无法监听');
+  assert.equal((await submit({ok: true, restarting: false})).calls, 0);
+});
+
+test('重启期间挂起、断开、503 和旧实例均可重试，只有新实例可确认', async () => {
+  const result = await submit(restart, [
+    'hang', 'body', 'offline', 503, {ok: true, started_unix: 100, uptime_s: 1},
+    {ok: true, started_unix: 101}
+  ]);
+  assert.equal(result.calls, 6);
+  assert.equal(result.now, 6 * 600 + 2 * 2000);
+  assert.equal(result.message, '已生效');
+});
+
+test('持续无响应时整体等待有上限，保留已保存提示', async () => {
+  const result = await submit(restart);
+  assert.ok(result.calls > 1 && result.now <= 15000);
+  assert.match(result.message, /已保存.*未确认/);
+});
+
+test('变更地址不轮询旧地址', async () => {
+  const result = await submit({...restart, next_url: 'http://127.0.0.1:8740/'});
+  assert.equal(result.calls, 0);
+  assert.match(result.message, /已保存.*8740.*确认/);
+});

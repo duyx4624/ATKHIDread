@@ -581,8 +581,7 @@ impl App {
         })
     }
 
-    pub fn session_json(&self) -> Value {
-        let now = Local::now();
+    pub fn session_json(&self, now: DateTime<Local>) -> Value {
         // 只把内存字段拷出来，读文件的活儿放到锁外
         let (online, fails, offline_since, start_at, store) = {
             let g = self.inner.lock().unwrap();
@@ -595,9 +594,9 @@ impl App {
             )
         };
         let online_s: i64 = store
-            .for_day(&self.cfg, &now.format("%Y-%m-%d").to_string())
+            .for_day(&self.cfg, business_today(now), now)
             .iter()
-            .map(|s| s.duration_s(now))
+            .map(|(_, seconds)| seconds)
             .sum();
 
         json!({
@@ -611,32 +610,39 @@ impl App {
         })
     }
 
-    pub fn sessions_json(&self, day: &str) -> Value {
-        let now = Local::now();
+    pub fn sessions_json(&self, day: Option<&str>, now: DateTime<Local>) -> Value {
+        let today = business_today(now);
+        let date = match day {
+            Some(s) => chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok(),
+            None => Some(today),
+        };
         let store = { self.inner.lock().unwrap().sessions.clone() };
-        let list = store.for_day(&self.cfg, day);
-        let total: i64 = list.iter().map(|s| s.duration_s(now)).sum();
+        let list = date.filter(|d| *d <= today)
+            .map(|d| store.for_day(&self.cfg, d, now))
+            .unwrap_or_default();
+        let total: i64 = list.iter().map(|(_, seconds)| seconds).sum();
+        let wakes = list.iter().filter(|(s, _)| Some(business_today(s.wake_at)) == date).count();
         json!({
-            "day": day,
+            "day": day.map(str::to_owned).unwrap_or_else(|| today.to_string()),
             "count": list.len(),
+            "wake_count": wakes,
             "online_s": total,
             "online_text": util::dur_text(total),
-            "sessions": list.iter().map(|s| s.to_json(now)).collect::<Vec<_>>(),
+            "sessions": list.iter().map(|(s, seconds)| s.to_json(now, *seconds)).collect::<Vec<_>>(),
         })
     }
 
-    pub fn daily_json(&self, start: Option<chrono::NaiveDate>, days: i64) -> Value {
+    pub fn daily_json(&self, start: Option<chrono::NaiveDate>, days: i64, now: DateTime<Local>) -> Value {
         let store = { self.inner.lock().unwrap().sessions.clone() };
         let rows = match start {
-            Some(date) => store.daily_from(&self.cfg, date, days, Local::now()),
-            None => store.daily(&self.cfg, days),
+            Some(date) => store.daily_from(&self.cfg, date, days, now),
+            None => store.daily_until(&self.cfg, days, now),
         };
         json!({ "days": rows })
     }
 
     /// 周视图：7 天的会话区间 + 自学习出来的时间轴范围。
-    pub fn week_json(&self, start: Option<&str>, days: i64) -> Value {
-        let now = Local::now();
+    pub fn week_json(&self, start: Option<&str>, days: i64, now: DateTime<Local>) -> Value {
         // 与 daily 同步：业务日 04:00 起，凌晨未睡时"今天"仍是前一天
         let today = business_today(now);
         let days = days.clamp(1, 366);
@@ -717,9 +723,9 @@ impl App {
         })
     }
 
-    pub fn usage_json(&self, days: i64) -> Value {
+    pub fn usage_json(&self, days: i64, now: DateTime<Local>) -> Value {
         let store = { self.inner.lock().unwrap().sessions.clone() };
-        json!({ "days": store.usage(&self.cfg, days) })
+        json!({ "days": store.usage(&self.cfg, days, now) })
     }
 
     pub fn history_json(&self, hours: i64, max_points: usize) -> Value {
@@ -848,6 +854,29 @@ mod tests {
     use super::jitter;
 
     #[test]
+    fn damaged_cycle_state_blocks_session_repair_until_retry() {
+        use super::*;
+        use std::fs;
+        let mut cfg = Config::default();
+        cfg.data_dir = std::env::temp_dir().join(format!("hidread-repair-{}", std::process::id()));
+        fs::create_dir(&cfg.data_dir).unwrap();
+        let session = br#"{"id":42,"wake_unix":100,"last_seen_unix":200}"#;
+        fs::write(cfg.session_state_path(), session).unwrap();
+        fs::write(cfg.cycle_state_path(), "{bad").unwrap();
+        for result in [App::new_readonly(cfg.clone()), App::new(cfg.clone())] {
+            assert!(result.err().unwrap().to_string().contains("cycle-state.json"));
+            assert_eq!(fs::read(cfg.session_state_path()).unwrap(), session);
+            assert_eq!(fs::read_to_string(cfg.cycle_state_path()).unwrap(), "{bad");
+            assert!(!cfg.sessions_path().exists());
+        }
+        fs::write(cfg.cycle_state_path(), r#"{"last_wired":false}"#).unwrap();
+        App::new(cfg.clone()).unwrap();
+        App::new(cfg.clone()).unwrap();
+        assert_eq!(util::read_rows(&cfg.sessions_path()).len(), 1);
+        fs::remove_dir_all(cfg.data_dir).unwrap();
+    }
+
+    #[test]
     fn year_summary_includes_leap_day_without_merging_idle_minutes() {
         use super::*;
         use chrono::TimeZone;
@@ -855,14 +884,15 @@ mod tests {
         cfg.data_dir = std::env::temp_dir().join(format!("hidread-year-{}", std::process::id()));
         let base = Local.with_ymd_and_hms(2024, 2, 29, 2, 0, 0).unwrap().timestamp();
         for (id, a, b) in [(1, base, base + 600), (2, base + 660, base + 7800)] {
-            util::append_line(&cfg.sessions_path(), &format!("{id},x,{a},x,{b},0,test")).unwrap();
+            util::append_line(&cfg.sessions_path(), &format!("{id},x,{a},x,{b},{},no_reply", b - a)).unwrap();
         }
         let app = App::new_readonly(cfg).unwrap();
-        let year = app.week_json(Some("2024-01-01"), 366);
+        let now = Local.with_ymd_and_hms(2025, 1, 1, 4, 0, 0).unwrap();
+        let year = app.week_json(Some("2024-01-01"), 366, now);
         assert_eq!(year["days"][59]["date"], "2024-02-29");
         assert_eq!(year["days"][59]["total_s"], 600);
         assert_eq!(year["total_s"], 7740);
-        let month = app.week_json(Some("2024-02-01"), 29);
+        let month = app.week_json(Some("2024-02-01"), 29, now);
         assert_eq!(month["total_s"], year["total_s"]);
         assert_eq!(month["range"]["to"], 24);
         std::fs::remove_dir_all(&app.cfg.data_dir).unwrap();

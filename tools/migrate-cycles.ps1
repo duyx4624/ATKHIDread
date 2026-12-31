@@ -1,19 +1,20 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
   把旧版 cycles.csv 迁移到新格式，或把某条已归档周期接成"进行中"。
 
   用法（先跑 -DryRun 看要改什么）：
     pwsh tools\migrate-cycles.ps1 -DryRun
-    pwsh tools\migrate-cycles.ps1 -Mode fill                 # 给旧行补第 13 列 online_s（安全，可重复跑）
+    pwsh tools\migrate-cycles.ps1 -Mode fill                 # 12 列补 online_s 和 kind，13 列只补 kind
     pwsh tools\migrate-cycles.ps1 -Mode fill -Recompute      # 连已有 online_s 一起按 sessions.csv 重算
+    pwsh tools\migrate-cycles.ps1 -Mode state                # 仅升级旧版充电快照，先完成 CSV 迁移
     pwsh tools\migrate-cycles.ps1 -Mode adopt                # 把最后一条**放电**周期接成当前周期
     pwsh tools\migrate-cycles.ps1 -Mode adopt -CycleId 12    # 指定 id（充电行会被拒绝）
 
   参数：
-    -DataDir <路径>  数据目录。**显式传参时只认这个目录**：里面没有 cycles.csv 就立刻退出，
+    -DataDir <路径>  数据目录。显式传参时只认这个目录，state 可单独迁移没有账本的快照，
                      不会再去猜别的账本（以前会静默回退，容易改到真实数据）
     -CycleId <n>     adopt 时指定 cycle_id，缺省取最大的放电周期
-    -Recompute       fill 时连已有 13 列的记录也重算 online_s（修正之前写错的数）
+    -Recompute       fill 时也重算已有的 online_s。仅在确认会话账本完整时使用。
     -ReplaceCurrent  cycle-state.json 里已有进行中周期时，允许 adopt 覆盖它
     -DryRun          只打印，不写文件
     -Force           服务在跑时也强行执行（不推荐）
@@ -27,7 +28,7 @@
 [CmdletBinding()]
 param(
     [string]$DataDir = '',
-    [ValidateSet('fill', 'adopt')]
+    [ValidateSet('fill', 'state', 'adopt')]
     [string]$Mode = 'fill',
     [int]$CycleId = 0,
     [switch]$Recompute,
@@ -44,7 +45,8 @@ function Resolve-DataDir {
     # 变成"悄悄改写另一处真实数据"（审查 P1-04）
     if ($Hint) {
         $p = [IO.Path]::GetFullPath($Hint)
-        if (-not (Test-Path (Join-Path $p 'cycles.csv'))) {
+        if ($Mode -eq 'state' -and (Test-Path -LiteralPath (Join-Path $p 'cycle-state.json'))) { return $p }
+        if (-not (Test-Path -LiteralPath (Join-Path $p 'cycles.csv'))) {
             throw "指定的数据目录里没有 cycles.csv：$p`n显式传 -DataDir 时只认该目录，不会回退到其他账本。"
         }
         return $p
@@ -78,6 +80,7 @@ function Format-Dur {
 }
 
 # ---------- 前置检查 ----------
+if ($Recompute -and $Mode -ne 'fill') { throw '-Recompute 仅用于 fill' }
 $dir = Resolve-DataDir $DataDir
 $cyclesPath = Join-Path $dir 'cycles.csv'
 $sessionsPath = Join-Path $dir 'sessions.csv'
@@ -92,128 +95,167 @@ if ($running -and -not $Force -and -not $DryRun) {
     throw "hidread 正在运行（PID $($running.Id -join ',')），请先从托盘退出再迁移，否则状态会被覆盖。加 -Force 可跳过此检查。"
 }
 
-# ---------- 读 CSV ----------
-$lines = @(Get-Content -Path $cyclesPath -Encoding UTF8 | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-if ($lines.Count -lt 1) { throw 'cycles.csv 是空的' }
-# cycles.csv 由程序追加写入，通常**没有表头**；测试或手工建的文件才可能带一行。
-# 判据是首字段能否当数字，而不是看第一行长什么样。
-$hasHeader = (($lines[0] -split ',')[0].Trim()) -notmatch '^\d+$'
-$header = if ($hasHeader) { $lines[0] } else { $null }
+# ---------- 验证全部记录后才允许备份和写回 ----------
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false, $true)
+$raw = if ($Mode -eq 'state' -and !(Test-Path -LiteralPath $cyclesPath)) { '' }
+       else { [IO.File]::ReadAllText($cyclesPath, $utf8NoBom) }
+# 保留原来的行尾、空行和末行是否换行，fill 只改需要补列的行。
+$lines = [regex]::Split($raw, '(\r\n|\r|\n)')
+$header = $null
+$headerChanged = $false
 $rows = New-Object System.Collections.ArrayList
-$startIdx = if ($hasHeader) { 1 } else { 0 }
-for ($i = $startIdx; $i -lt $lines.Count; $i++) {
-    [void]$rows.Add(@($lines[$i] -split ','))
+$plan = New-Object System.Collections.ArrayList
+$needSpans = $Recompute.IsPresent
+$state = $null
+if (Test-Path -LiteralPath $statePath) {
+    $state = [IO.File]::ReadAllText($statePath, $utf8NoBom) | ConvertFrom-Json
+    if ($null -eq $state) { throw 'cycle-state.json 为空，请先检查快照' }
 }
-Write-Host ("cycles.csv：{0} 条记录{1}" -f $rows.Count, $(if ($hasHeader) { '（含表头）' } else { '（无表头）' }))
+for ($i = 0; $i -lt $lines.Count; $i += 2) {
+    if ([string]::IsNullOrWhiteSpace($lines[$i])) { continue }
+    $r = $lines[$i] -split ','
+    $where = "cycles.csv 第 $($i / 2 + 1) 行"
+    if ($r.Count -lt 12 -or $r.Count -gt 14) { throw "$where 列数异常，请检查原件" }
+    if ($Mode -ne 'fill' -and $r.Count -ne 14) { throw "$where 请先运行 -Mode fill" }
+    if ($r[0] -ceq 'cycle_id') {
+        if ($header -or $rows.Count -or $r[11] -cne 'note' -or
+            ($r.Count -ge 13 -and $r[12] -cne 'online_s') -or
+            ($r.Count -eq 14 -and $r[13] -cne 'kind')) { throw "$where 表头异常" }
+        $headerChanged = $r.Count -lt 14
+        if ($r.Count -eq 12) { $lines[$i] += ',online_s' }
+        if ($headerChanged) { $lines[$i] += ',kind' }
+        $header = $lines[$i]
+        continue
+    }
+    if ($r[0] -notmatch '^\d+$' -or $r[2] -notmatch '^-?\d+$' -or $r[5] -notmatch '^-?\d+$' -or
+        [long]$r[5] -lt [long]$r[2] -or !$r[10].Trim() -or
+        ($r.Count -eq 14 -and $r[13] -cnotin 'charge','discharge')) { throw "$where 周期字段异常" }
+    foreach ($col in 7,8,9,12) {
+        if ($col -lt $r.Count -and ($r[$col] -notmatch '^\d+$' -or [long]$r[$col] -lt 0)) {
+            throw "$where 时长字段异常"
+        }
+    }
+    if ($r.Count -lt 14) {
+        # 只有旧放电行才能补 discharge。不能把充电行或截断的备注补成完整记录。
+        if ($r[11] -eq 'unplugged' -or $r[10] -in 'backfill','full','charging' -or
+            ($null -ne $state.charge_id -and [long]$state.charge_id -eq [long]$r[0])) {
+            throw "$where 疑似缺失类型的充电记录，请先核对原件"
+        }
+        if ($null -ne $state.id -and [long]$state.id -eq [long]$r[0]) {
+            throw "$where 与进行中放电周期同号，不能确定是否已完整归档，请核对原件"
+        }
+        if ($r.Count -eq 12) {
+            $needSpans = $true
+            foreach ($note in 'plugged_in','unplugged','no_reply','possible_recharge','history') {
+                if ($r[11] -and $note -cne $r[11] -and $note.StartsWith($r[11])) {
+                    throw "$where 备注可能已截断，请先核对原件"
+                }
+            }
+        }
+    }
+    [void]$plan.Add([pscustomobject]@{
+        Index = $rows.Count; Line = $i; Row = $r; Id = $r[0]; Online = $null; Duration = [long]$r[7]
+    })
+    [void]$rows.Add($r)
+}
+
+# 旧充电起点没有独立编号。不能猜测起点电量，也不能占用已有编号。
+if ($Mode -eq 'state') {
+    $old = $null -ne $state -and $state.PSObject.Properties['charge_started_unix']
+    if (!$old -and ($null -eq $state.charge_start_unix -or $null -ne $state.charge_id)) {
+        Write-Host '没有需要转换的旧充电快照。'
+        return
+    }
+    if ($old -and ($state.PSObject.Properties['charge_start_unix'] -or $null -ne $state.charge_id)) {
+        throw '快照中的充电字段冲突，请人工核对'
+    }
+    $start = if ($old) { $state.charge_started_unix } else { $state.charge_start_unix }
+    if ($null -ne $start) {
+        if ($start -isnot [long] -and $start -isnot [int]) { throw '旧充电时间戳无效' }
+        [void][DateTimeOffset]::FromUnixTimeSeconds($start)
+        if ($state.last_wired -eq $false) { throw '充电起点与连线状态冲突，请人工核对' }
+        $maxId = [long]$state.id
+        foreach ($p in $plan) { $maxId = [Math]::Max($maxId, [long]$p.Id) }
+        $state | Add-Member -NotePropertyMembers @{
+            charge_id = $maxId + 1; charge_start_level = $null
+            charge_quality = 'estimated'; charge_online_s = 0; charge_offline_s = 0
+        } -ErrorAction Stop
+        if ($old) { $state | Add-Member -NotePropertyName charge_start_unix -NotePropertyValue $start }
+        $state | Add-Member -NotePropertyName last_wired -NotePropertyValue $true -Force
+        Write-Host "旧充电起点 $start → 充电周期 #$($state.charge_id)，起点电量未知"
+    } elseif ($null -eq $state.start_unix) {
+        throw '旧快照没有有效的周期起点，请人工核对'
+    }
+    $state.PSObject.Properties.Remove('charge_started_unix')
+    if ($DryRun) { Write-Host 'DryRun：仅预览快照转换。'; return }
+    $json = $state | ConvertTo-Json -Depth 8
+    $backup = "$statePath.bak-$(Get-Date -Format 'yyyyMMdd-HHmmss-fff')"
+    [IO.File]::WriteAllText("$statePath.tmp", $json, $utf8NoBom)
+    [IO.File]::Replace("$statePath.tmp", $statePath, $backup)
+    Write-Host "已转换 cycle-state.json，原件备份在 $backup"
+    return
+}
 
 $spans = New-Object System.Collections.ArrayList
-if (Test-Path $sessionsPath) {
-    # sessions.csv 由程序追加写入，通常没有表头。旧代码无条件 `Select-Object -Skip 1`，
-    # 会把第一条会话（也就是最老那个周期对应的在线时长）直接丢掉（审查 P2-11）。
-    # 判据与 cycles.csv 一致：首字段能不能当数字。
-    $sessionLines = @(Get-Content -Path $sessionsPath -Encoding UTF8 | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-    $sessHasHeader = $sessionLines.Count -gt 0 -and ((($sessionLines[0] -split ',')[0].Trim()) -notmatch '^\d+$')
-    $sessionRows = if ($sessHasHeader) { $sessionLines | Select-Object -Skip 1 } else { $sessionLines }
-    foreach ($line in $sessionRows) {
-        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+if ($needSpans) {
+    foreach ($line in [IO.File]::ReadAllLines($sessionsPath, $utf8NoBom)) {
+        if (!$line.Trim()) { continue }
         $c = $line -split ','
-        if ($c.Count -lt 5) { continue }
-        $s = [int64]0; $e = [int64]0
-        if ([int64]::TryParse($c[2], [ref]$s) -and [int64]::TryParse($c[4], [ref]$e) -and $e -gt $s) {
-            [void]$spans.Add(@($s, $e))
-        }
+        if ($c[0] -eq 'session_id') { continue }
+        if ($c.Count -ne 7 -or $c[2] -notmatch '^-?\d+$' -or $c[4] -notmatch '^-?\d+$' -or
+            [long]$c[4] -lt [long]$c[2]) { throw 'sessions.csv 存在异常记录，无法补算在线时长' }
+        [void]$spans.Add(@([long]$c[2], [long]$c[4]))
+    }
+    if (!$spans.Count) { throw 'sessions.csv 无会话，无法补算在线时长' }
+}
+
+$changed = $headerChanged
+if ($headerChanged) { Write-Host '表头补齐到 14 列' }
+foreach ($p in $plan) {
+    $r = $p.Row
+    if ($r.Count -eq 12 -or $Recompute) {
+        $p.Online = Get-OnlineSeconds ([long]$r[2]) ([long]$r[5]) $spans
+        if ($r.Count -eq 12) { $r += [string]$p.Online }
+        else { $r[12] = [string]$p.Online }
+    } else {
+        $p.Online = [long]$r[12]
+    }
+    if ($r.Count -eq 13) { $r += 'discharge' }
+    $line = $r -join ','
+    if ($line -cne $lines[$p.Line]) {
+        Write-Host "  #$($p.Id) → online_s=$($r[12]), kind=$($r[13])"
+        $lines[$p.Line] = $line
+        $changed = $true
     }
 }
-Write-Host ("sessions.csv：{0} 个在线区间（用于补算 online_s）" -f $spans.Count)
-Write-Host ''
-
-# ---------- 计算每条记录的 online_s ----------
-$plan = New-Object System.Collections.ArrayList
-for ($i = 0; $i -lt $rows.Count; $i++) {
-    $r = $rows[$i]
-    $colCount = $r.Count
-    $startUnix = [int64]0; $endUnix = [int64]0
-    $ok = ([int64]::TryParse($r[2], [ref]$startUnix) -and [int64]::TryParse($r[5], [ref]$endUnix))
-    $online = if ($ok) { Get-OnlineSeconds $startUnix $endUnix $spans } else { [int64]0 }
-    [void]$plan.Add([pscustomobject]@{
-            Index     = $i
-            Row       = $r
-            Id        = $r[0]
-            Cols      = $colCount
-            Online    = $online
-            Duration  = if ($r.Count -gt 7) { [int64]$r[7] } else { [int64]0 }
-            Quality   = if ($r.Count -gt 10) { $r[10] } else { '?' }
-            NeedsFill = ($colCount -lt 13)
-        })
+if ($Mode -eq 'fill' -and !$changed) {
+    Write-Host '没有需要补齐或重算的记录。'
+    return
 }
 
-Write-Host '记录一览：'
-$plan | ForEach-Object {
-    $flag = if ($_.NeedsFill) { '待补 online_s' } else { '已是新格式' }
-    if (-not $_.NeedsFill -and $Recompute) { $flag = '待重算 online_s' }
-    Write-Host ('  #{0}  {1}  {2}  {3}' -f $_.Id, (Format-Dur $_.Duration), $_.Quality, $flag)
-}
-Write-Host ''
-
-# ---------- 执行 ----------
-$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-$backupDir = Join-Path $dir ("backup-$stamp")
-
+$backupDir = Join-Path $dir ("backup-" + (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
 if (-not $DryRun) {
-    New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
-    Copy-Item $cyclesPath (Join-Path $backupDir 'cycles.csv') -Force
-    if (Test-Path $statePath) { Copy-Item $statePath (Join-Path $backupDir 'cycle-state.json') -Force }
-    Write-Host "已备份到 $backupDir" -ForegroundColor DarkGray
+    New-Item -ItemType Directory -Path $backupDir | Out-Null
+    if ($Mode -eq 'adopt') {
+        Copy-Item -LiteralPath $cyclesPath -Destination $backupDir
+        if ($null -ne $state) { Copy-Item -LiteralPath $statePath -Destination $backupDir }
+    }
 }
-
-# 写盘统一用"不带 BOM 的 UTF-8"：Windows PowerShell 5.1 的
-# `Set-Content -Encoding UTF8` 会给文件加 BOM，而 Rust 侧直接把文本交给
-# serde_json，BOM 会让整个快照解析失败并被静默忽略（审查 P1-05）。
-$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 if ($Mode -eq 'fill') {
-    $filled = 0
-    foreach ($p in $plan) {
-        $needFill = $p.NeedsFill
-        # -Recompute：已有 13 列的记录也按 sessions.csv 重算，
-        # 用来修正之前写错的 online_s（普通重跑只补列，不会纠正错值）
-        if (-not ($needFill -or $Recompute)) { continue }
-        $idx = $p.Index
-        if ($idx -lt 0 -or $idx -ge $rows.Count) { continue }
-        if ($needFill) {
-            $rows[$idx] = @($p.Row) + @([string]$p.Online)
-            Write-Host ("  补齐 #$($p.Id)：online_s=$($p.Online)（$(Format-Dur $p.Online)）")
-        } else {
-            $old = [int64]0
-            [void][int64]::TryParse([string]$p.Row[12], [ref]$old)
-            if ($old -eq $p.Online) { continue }
-            $row = @($p.Row)
-            $row[12] = [string]$p.Online
-            $rows[$idx] = $row
-            Write-Host ("  重算 #$($p.Id)：online_s $old → $($p.Online)（$(Format-Dur $p.Online)）")
-        }
-        $filled++
-    }
-    if ($filled -eq 0) {
-        Write-Host '没有需要补齐/重算的记录。' -ForegroundColor Yellow
-    } elseif (-not $DryRun) {
-        $out = @()
-        if ($header) { $out += $header }
-        $out += ($rows | ForEach-Object { ($_ -join ',') })
-        [IO.File]::WriteAllLines($cyclesPath, $out, $utf8NoBom)
-        Write-Host "已写回 cycles.csv（$filled 条）" -ForegroundColor Green
+    if (-not $DryRun) {
+        $tmp = "$cyclesPath.tmp"
+        [IO.File]::WriteAllText($tmp, ($lines -join ''), $utf8NoBom)
+        [IO.File]::Replace($tmp, $cyclesPath, (Join-Path $backupDir 'cycles.csv'))
+        Write-Host '已写回 14 列 cycles.csv'
     }
 }
 elseif ($Mode -eq 'adopt') {
-    # 第 14 列 kind 决定这条记录是放电还是充电。旧代码不看它，
-    # 于是"取最大 id"有可能选中充电行，随后把充电历史从 CSV 移走、
-    # 又按放电恢复进状态文件（审查 P1-05）。
-    $kindOf = { param($row) if ($row.Count -ge 14 -and $row[13]) { $row[13] } else { 'discharge' } }
-    $discharges = @($plan | Where-Object { (& $kindOf $_.Row) -ne 'charge' })
+    $discharges = @($plan | Where-Object { $_.Row[13] -ceq 'discharge' })
 
     $target = if ($CycleId -gt 0) {
         $hit = $plan | Where-Object { [int]$_.Id -eq $CycleId } | Select-Object -First 1
-        if ($hit -and (& $kindOf $hit.Row) -eq 'charge') {
+        if ($hit -and $hit.Row[13] -ceq 'charge') {
             throw "#$CycleId 是充电周期（kind=charge），不能接成放电周期：Rust 侧恢复的顶层周期一律按放电处理，接进去会把充电历史改写成放电。"
         }
         $hit
@@ -225,31 +267,11 @@ elseif ($Mode -eq 'adopt') {
     # 覆盖进行中的状态是破坏性操作：必须显式声明。
     # 进行中的周期可能是放电（id）也可能是**只充电**（charge_id）——
     # 只看 id 会漏掉"正在充电、还没开始放电"的快照。
-    # 0.2.9 之前的快照没有 charge_id，只有 charge_started_unix / charge_start_unix，
-    # 运行时依然能把它恢复成充电周期，所以这里也要一并识别。
-    if (Test-Path $statePath) {
-        $cur = $null
-        try { $cur = Get-Content $statePath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $cur = $null }
-        if ($null -ne $cur) {
-            $curId = [int64]0
-            $curChargeId = [int64]0
-            $legacyCharge = [int64]0
-            if ($null -ne $cur.id) { [void][int64]::TryParse([string]$cur.id, [ref]$curId) }
-            if ($null -ne $cur.charge_id) { [void][int64]::TryParse([string]$cur.charge_id, [ref]$curChargeId) }
-            foreach ($k in @('charge_start_unix', 'charge_started_unix')) {
-                if ($null -ne $cur.$k) {
-                    $ts = [int64]0
-                    if ([int64]::TryParse([string]$cur.$k, [ref]$ts) -and $ts -gt 0) { $legacyCharge = $ts }
-                }
-            }
-            if (($curId -gt 0 -or $curChargeId -gt 0 -or $legacyCharge -gt 0) -and -not $ReplaceCurrent) {
-                $names = @()
-                if ($curId -gt 0) { $names += "放电 #$curId" }
-                if ($curChargeId -gt 0) { $names += "充电 #$curChargeId" }
-                if ($legacyCharge -gt 0) { $names += '充电（旧格式快照）' }
-                throw ("cycle-state.json 里已有进行中的周期（" + ($names -join '、') + "），adopt 会覆盖它。确认要替换请加 -ReplaceCurrent。")
-            }
-        }
+    if ($null -ne $state -and $state.PSObject.Properties['charge_started_unix']) {
+        throw '请先运行 -Mode state 迁移充电快照'
+    }
+    if ($null -ne $state -and !$ReplaceCurrent) {
+        throw 'cycle-state.json 已存在，adopt 会覆盖它。确认要替换请加 -ReplaceCurrent。'
     }
 
     $maxId = ($plan | ForEach-Object { [int]$_.Id } | Measure-Object -Maximum).Maximum
@@ -273,7 +295,7 @@ elseif ($Mode -eq 'adopt') {
     Write-Host ''
     Write-Host ("将接续 #{0}：{1} 起，原时长 {2}，质量 {3} → 新周期 id {4}" -f `
             $target.Id, $r[1], (Format-Dur $target.Duration), $quality, $newId)
-    Write-Host ("  补算的在线时长：$(Format-Dur $target.Online)（来自 sessions.csv）")
+    Write-Host ("  在线时长：$(Format-Dur $target.Online)")
     Write-Host '  该行会从 cycles.csv 移除，end_level 丢弃，等下次插线才重新记终点。' -ForegroundColor Yellow
     if (Test-Path $statePath) {
         Write-Host '  当前进行中的周期会被这条覆盖（原 state 已备份）。' -ForegroundColor Yellow

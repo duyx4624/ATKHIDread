@@ -76,20 +76,28 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     // 自启注册的命令带 --autostart：开机启动时不打扰，只在手动双击时提示
     let notify = !args.iter().any(|a| a == "--autostart");
     let filtered: Vec<String> = args.iter().filter(|a| *a != "--autostart").cloned().collect();
-    let cfg = Config::load(&filtered)?;
-
-    // 无控制台（双击启动）→ 日志写文件，避免日志凭空消失
-    if !has_console() {
-        let log = cfg
-            .log_file
-            .clone()
-            .unwrap_or_else(|| cfg.data_dir.join("hidread.log"));
-        redirect_output(&log);
-    }
-
     if !acquire_single_instance(restart_wait_ms())? {
         eprintln!("hidread 已经在运行，本次启动直接退出");
         return Ok(());
+    }
+
+    let cfg = Config::load_for_service(&filtered)?;
+    // 取得单实例锁后才打开日志，绑定和恢复失败仍能留下诊断。
+    if !has_console() {
+        let default = cfg.data_dir.join("hidread.log");
+        match cfg.log_file.as_deref().map(|path| open_log(path, false)) {
+            Some(Ok(file)) => redirect_output(file),
+            custom => {
+                // 默认日志也不可用时，保留现有标准错误输出，避免日志故障阻止采样。
+                match open_log(&default, true) {
+                    Ok(file) => redirect_output(file),
+                    Err(e) => eprintln!("无法打开默认日志：{e:#}"),
+                }
+                if let Some(Err(e)) = custom {
+                    eprintln!("未使用自定义日志：{e:#}");
+                }
+            }
+        }
     }
 
     // 先绑定端口：端口被占用时立即失败，而不是静默跑在后台。
@@ -100,7 +108,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     // 自启命令已改成不带 --data-dir（数据目录由 config.json 决定）。
     // 迁移的判据是"摘掉覆盖参数后会用哪个目录"，不是"当前实例在用哪个目录"：
     // 当前实例可能正是靠 --data-dir 指到别处的，两者不同就不能动这条命令。
-    let default_dir = Config::load(&[]).map(|c| c.data_dir).unwrap_or_else(|_| cfg.data_dir.clone());
+    let default_dir = Config::load_for_service(&[]).map(|c| c.data_dir).unwrap_or_else(|_| cfg.data_dir.clone());
     if let Err(e) = autostart::migrate_if_stale(&default_dir) {
         eprintln!("迁移自启命令失败：{e:#}");
     }
@@ -280,26 +288,26 @@ fn cmd_probe(args: &[String]) -> Result<()> {
 }
 
 fn cmd_sessions(args: &[String]) -> Result<()> {
-    let cfg = Config::load(args)?;
-    let day = arg_value(args, "--day")
-        .unwrap_or_else(|| Local::now().format("%Y-%m-%d").to_string());
+    let cfg = Config::load_readonly(args)?;
+    let day = arg_value(args, "--day");
 
     // 只读构造：查询命令不得归档会话、不得删状态文件（审查 P1-01）
     let app = App::new_readonly(cfg)?;
-    let v = app.sessions_json(&day);
+    let v = app.sessions_json(day.as_deref(), Local::now());
 
     println!(
-        "{} 共 {} 段，在线 {}",
-        day,
+        "{} 共 {} 段，唤醒 {} 次，当日在线 {}",
+        v["day"].as_str().unwrap_or("-"),
         v["count"].as_u64().unwrap_or(0),
+        v["wake_count"],
         v["online_text"].as_str().unwrap_or("-")
     );
     for s in v["sessions"].as_array().cloned().unwrap_or_default() {
         println!(
-            "  {} → {}  {:>7}  {}",
+            "  {} → {}  当日 {:>7}  {}",
             short_hm(&s["wake_at"]),
             short_hm(&s["sleep_at"]),
-            s["duration_text"].as_str().unwrap_or("-"),
+            s["online_text"].as_str().unwrap_or("-"),
             s["end_reason"].as_str().unwrap_or("-")
         );
     }
@@ -307,7 +315,7 @@ fn cmd_sessions(args: &[String]) -> Result<()> {
 }
 
 fn cmd_cycles(args: &[String]) -> Result<()> {
-    let cfg = Config::load(args)?;
+    let cfg = Config::load_readonly(args)?;
     let limit = arg_value(args, "--limit")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(10);
@@ -377,12 +385,12 @@ fn cmd_cycles(args: &[String]) -> Result<()> {
 }
 
 fn cmd_daily(args: &[String]) -> Result<()> {
-    let cfg = Config::load(args)?;
+    let cfg = Config::load_readonly(args)?;
     let days = arg_value(args, "--days")
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(14);
     let app = App::new_readonly(cfg)?;
-    let v = app.daily_json(None, days);
+    let v = app.daily_json(None, days, Local::now());
 
     println!("日期        唤醒  在线    首次   末次   电量 首/末/低/高  有线");
     for d in v["days"].as_array().cloned().unwrap_or_default() {
@@ -404,7 +412,7 @@ fn cmd_daily(args: &[String]) -> Result<()> {
 }
 
 fn cmd_history(args: &[String]) -> Result<()> {
-    let cfg = Config::load(args)?;
+    let cfg = Config::load_readonly(args)?;
     let days = arg_value(args, "--days")
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(7);
@@ -535,33 +543,62 @@ fn has_console() -> bool {
     unsafe { !GetConsoleWindow().0.is_null() }
 }
 
-/// 无控制台时把 stdout/stderr 重定向到日志文件；超过 2 MB 就重开一个。
-fn redirect_output(path: &Path) {
-    use std::os::windows::io::AsRawHandle;
-
+/// 只有默认日志由程序轮换。自定义目标只允许追加。
+fn open_log(path: &Path, managed: bool) -> Result<std::fs::File> {
+    config::check_log_path(path)?;
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent)?;
     }
-    if std::fs::metadata(path)
-        .map(|m| m.len() > 2 * 1024 * 1024)
-        .unwrap_or(false)
-    {
-        let _ = std::fs::remove_file(path);
-    }
-
-    if let Ok(f) = std::fs::OpenOptions::new()
+    let rotate = managed && path.metadata().is_ok_and(|m| m.len() > 2 * 1024 * 1024);
+    std::fs::OpenOptions::new()
         .create(true)
-        .append(true)
+        .write(rotate)
+        .append(!rotate)
+        .truncate(rotate)
         .open(path)
-    {
-        let raw = f.as_raw_handle();
-        unsafe {
-            let _ = SetStdHandle(STD_ERROR_HANDLE, HANDLE(raw));
-            let _ = SetStdHandle(STD_OUTPUT_HANDLE, HANDLE(raw));
-        }
-        // 句柄交给标准输出，进程生命周期内不关闭
-        std::mem::forget(f);
+        .with_context(|| format!("打开日志失败：{}", path.display()))
+}
+
+fn redirect_output(file: std::fs::File) {
+    use std::os::windows::io::AsRawHandle;
+    let raw = file.as_raw_handle();
+    unsafe {
+        let _ = SetStdHandle(STD_ERROR_HANDLE, HANDLE(raw));
+        let _ = SetStdHandle(STD_OUTPUT_HANDLE, HANDLE(raw));
     }
+    // 句柄交给标准输出，进程生命周期内不关闭
+    std::mem::forget(file);
+}
+
+#[test]
+fn log_targets_preserve_ledgers_and_custom_files() {
+    use std::{fs, io::Write};
+    let dir = std::env::temp_dir().join(format!("hidread-logs-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    for name in ["Sessions.CSV", "cycles.csv", "CONFIG.json", "session-state.JSON",
+                 "cycle-state.json", "cycle-state.json.tmp", "config.json.rb", ".hidread-backup",
+                 "sessions.csv/debug.log",
+                 "records/2026/12/History-2026-12-31.csv",
+                 "records/2026/12/EVENTS-2026-12-31.csv"] {
+        let path = dir.join(name);
+        assert!(open_log(&path, false).is_err());
+        assert!(!path.exists());
+    }
+    assert!(Config::check_raw(&serde_json::json!({"log_file":"logs/../Sessions.CSV"})).is_err());
+    let data = vec![b'x'; 2 * 1024 * 1024 + 1];
+    for (name, managed) in [("sessions.csv", false), ("custom.log", false), ("hidread.log", true)] {
+        let path = dir.join(name);
+        fs::write(&path, &data).unwrap();
+        if name == "sessions.csv" {
+            assert!(open_log(&path, managed).is_err());
+            assert_eq!(fs::read(&path).unwrap(), data);
+        } else {
+            open_log(&path, managed).unwrap().write_all(b"ok").unwrap();
+            let bytes = fs::read(&path).unwrap();
+            assert_eq!(bytes.strip_suffix(b"ok").unwrap(), if managed { &[][..] } else { &data[..] });
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
 }
 
 /// 命名互斥量保证只跑一份，避免两个进程抢同一个设备的输入队列。

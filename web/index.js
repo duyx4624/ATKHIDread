@@ -9,10 +9,20 @@ const $=id=>document.getElementById(id);
 function toast(text,err){const t=$('toast');t.textContent=text;t.className='show'+(err?' err':'');clearTimeout(t._t);t._t=setTimeout(()=>t.className='',4000);}
 function fmtSince(iso){if(!iso)return '--';const d=new Date(iso);return '自 '+d.toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'});}
 async function loadConfig(){
+  const auto=document.querySelector('[data-key="autostart"]');
+  auto.disabled=auto.indeterminate=true;
   const c=await (await fetch('/api/config',{cache:'no-store'})).json();
   for(const el of fields){
     const k=el.dataset.key;
-    if(el.type==='checkbox') el.checked=!!c[k];
+    if(k==='autostart'){
+      const unknown=typeof c[k]!=='boolean';
+      el.disabled=el.indeterminate=unknown;
+      el.checked=c[k]===true;
+      const label=el.labels[0];
+      label.title=c.autostart_error||'';
+      label.lastChild.textContent=unknown?' 开机自启（状态未知，请刷新重试）':' 开机自启（登录时静默启动）';
+    }
+    else if(el.type==='checkbox') el.checked=!!c[k];
     else if(k==='pids') el.value=(c[k]||[]).join(',');
     else if(el.tagName==='SELECT'){
       // 配置文件里可能是下拉框没有预设的值（如 45s），补一个选项再选中，
@@ -162,11 +172,22 @@ async function loadStatus(){
     }
   }catch(e){ batteryStatus=null; renderEstimate(); $('badge').className='badge off'; $('badge').textContent='服务不可达'; }
 }
+// 超时覆盖响应体读取，单次健康检查挂起不影响后续重试。
+async function timedJson(url,options,timeout){
+  const ctl=new AbortController();
+  const guard=setTimeout(()=>ctl.abort(),timeout);
+  try{
+    const response=await fetch(url,{...options,signal:ctl.signal});
+    const data=await response.json();
+    return response.ok?data:{ok:false,error:data.error};
+  }finally{ clearTimeout(guard); }
+}
 $('f').addEventListener('submit',async e=>{
   e.preventDefault();
   const body={};
   for(const el of fields){
     const k=el.dataset.key;
+    if(k==='autostart'&&el.disabled) continue;
     if(el.type==='checkbox') body[k]=el.checked;
     else if(k==='pids') body[k]=el.value.split(',').map(s=>s.trim()).filter(Boolean);
     else if(numKeys.has(k)){
@@ -182,63 +203,51 @@ $('f').addEventListener('submit',async e=>{
     else body[k]=el.value.trim();
   }
   $('save').disabled=true; $('msg').textContent='保存中…'; $('msg').className='msg';
-  // 记下当前实例的启动时刻：重启后 /health 必须报另一个值。
-  // 只靠 uptime_s<20 会把"老进程本来就很年轻"误判成重启成功。
-  let prevStart=null;
   try{
-    const h0=await fetch('/health',{cache:'no-store'});
-    if(h0.ok)prevStart=(await h0.json()).started_unix;
-  }catch(_){}
-  // fetch 默认没有超时：连接被内核接住但没人处理时会永远等下去，
-  // 页面就卡在"保存中"。12 秒足够走完保存 + 一次重启。
-  const ctl=new AbortController();
-  const guard=setTimeout(()=>ctl.abort(),12000);
-  try{
-    const r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:ctl.signal});
-    const j=await r.json();
-    if(!j.ok){ $('msg').textContent=j.error||'保存失败'; $('msg').className='msg err'; $('save').disabled=false; return; }
+    const j=await timedJson('/api/config',{
+      method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)
+    },12000);
+    if(!j.ok){ $('msg').textContent=j.error||'保存失败'; $('msg').className='msg err'; return; }
     if(!j.restarting){
       // 只改了开机自启：写注册表即生效，不重启
       toast(j.changed?'已保存':'没有需要保存的改动');
-      $('msg').textContent='已生效';
-      $('msg').className='msg';
-      $('save').disabled=false;
+      $('msg').textContent=j.autostart_error||'已生效';
+      $('msg').className=j.autostart_error?'msg err':'msg';
       return;
     }
     if(j.next_url){
       // 端口/监听地址变了：旧地址马上没人听，跨源轮询也过不去，
       // 只能明确告诉用户去哪个新地址（审查 P2-08）
-      toast('已保存，监听地址已变更');
-      $('msg').innerHTML='服务已在 <a href="'+j.next_url+'" target="_blank" rel="noreferrer">'+j.next_url+'</a> 重启，请打开新地址';
-      $('save').disabled=false;
+      toast('已保存，等待确认重启');
+      $('msg').innerHTML='设置已保存，请稍后打开 <a href="'+j.next_url+'" target="_blank" rel="noreferrer">'+j.next_url+'</a> 确认服务已启动';
       return;
     }
     toast('已保存，正在重启…');
-    $('msg').textContent='服务重启中…';
-    for(let i=0;i<25;i++){
+    $('msg').textContent='设置已保存，等待服务重启…';
+    const deadline=performance.now()+15000;
+    while(performance.now()+600<deadline){
       await new Promise(r=>setTimeout(r,600));
+      const remaining=deadline-performance.now();
+      if(remaining<=0)break;
       try{
-        const h=await fetch('/health',{cache:'no-store'});
-        if(!h.ok) continue;              // 退场中的老进程会回 503
-        const jh=await h.json();
-        // 实例代次变了才算重启完成；拿不到 started_unix 时退回 uptime 判断
-        const fresh=(typeof prevStart==='number'&&typeof jh.started_unix==='number')
-          ? jh.started_unix!==prevStart
-          : (typeof jh.uptime_s==='number'&&jh.uptime_s<20);
+        const jh=await timedJson('/health',{cache:'no-store'},Math.min(2000,remaining));
+        // 与实际处理保存请求的进程比较，旧实例即使刚启动也不能确认重启。
+        const fresh=typeof j.started_unix==='number'&&typeof jh.started_unix==='number'
+          &&jh.started_unix!==j.started_unix;
         if(jh.ok&&fresh){
-          toast('已重启，设置生效'); $('msg').textContent='已生效'; $('save').disabled=false; loadStatus(); return;
+          toast('已重启，设置生效');
+          $('msg').textContent=j.autostart_error?'其他设置已生效。'+j.autostart_error:'已生效';
+          loadStatus(); return;
         }
       }catch(_){}
     }
     toast('服务未在预期时间内恢复，请检查 data/hidread.log',true);
-    $('msg').textContent='重启超时，请刷新页面确认';
-    $('save').disabled=false;
+    $('msg').textContent='设置已保存，尚未确认服务重启，请刷新页面确认';
   }catch(err){
     const timeout=err&&err.name==='AbortError';
     $('msg').textContent=timeout?'请求超时：设置可能已保存，请刷新页面确认':'请求失败：'+err;
     $('msg').className='msg err';
-    $('save').disabled=false;
-  }finally{ clearTimeout(guard); }
+  }finally{ $('save').disabled=false; }
 });
 // ---------- 缩略图 / 放大 ----------
 let lastWeek=null, weekAbort=null;
@@ -660,7 +669,7 @@ function cycleRow(c,withId){
     +'<td class="n">'+fmtMDT(c.start_at,withId)+'</td>'
     +'<td class="n">'+fmtMDT(c.end_at,withId)+'</td>'
     +'<td class="n">'+c.duration_text+'</td>'
-    +'<td class="n">'+(c.online_recorded?c.online_text:'—')+'</td>'
+    +'<td class="n">'+c.online_text+'</td>'
     +lvCell
     +'<td>'+q+'</td></tr>';
 }
@@ -699,7 +708,7 @@ async function loadPanels(){
     lastWeek=w;
     drawWeek($('week-thumb'),w,280);
     fitOn($('week-thumb'),()=>{if(lastWeek)drawWeek($('week-thumb'),lastWeek,280);});
-    $('week-sum').textContent='本周合计 '+fmtDur(w.total_s)+' · 每天平均 '+fmtDur(Math.round(w.total_s/7))
+    $('week-sum').textContent='本周合计 '+fmtDur(w.total_s)+' · 每天平均 '+fmtDur(weekAverage(w))
       +' · 时间轴 '+hourLabel(w.range.from)+'–'+hourLabel(w.range.to)+'（按本周记录）';
     if(cy){
       const cycleRows=cy.history||[];

@@ -60,6 +60,17 @@ pwsh -File tools/migrate-records.ps1 -DataDir .\data
 
 脚本只移动顶层日期有效的采样和事件文件，不改写内容。目标重名会在移动前中止，需先核对冲突文件。中途意外停止后可重新运行。
 
+周期账本只接受 14 列，充电快照需要独立编号。升级或恢复备份时，先退出程序并备份，在独立副本上按顺序预览和迁移。核对编号、时长和统计后再切换数据。发布包中的命令去掉 `tools/`。
+
+```powershell
+pwsh -File tools/migrate-cycles.ps1 -DataDir .\data -Mode fill -DryRun
+pwsh -File tools/migrate-cycles.ps1 -DataDir .\data -Mode fill
+pwsh -File tools/migrate-cycles.ps1 -DataDir .\data -Mode state -DryRun
+pwsh -File tools/migrate-cycles.ps1 -DataDir .\data -Mode state
+```
+
+只有确认是旧放电记录才执行 `fill`。13 列行只补 `discharge`，12 列行还需完整的 `sessions.csv` 补算在线秒数。怀疑截断时先核对备份，不能靠补列修复。只有快照而无账本时直接运行 `state`。它为旧充电起点分配新编号，起点电量保持未知，移除旧字段。已是当前格式的文件不会重写。回填或接续周期前先完成迁移。
+
 恢复时先退出程序并留存现有数据。将同一份周备份中的账本和状态 JSON 复制到空数据目录，按需从月归档复制采样 CSV 到对应的 `records/YYYY/MM/` 目录。若要恢复配置，把周备份中的 `config.json` 放到 exe 旁，并确认它指向要使用的数据目录。
 
 ## LiteMonitor

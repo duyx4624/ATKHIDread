@@ -1,7 +1,8 @@
 //! 历史采样：内存环形缓冲（24h）+ 按天 CSV 落盘。
 
 use std::collections::{BTreeSet, VecDeque};
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 use crate::session::{business_day_start, business_today};
 
@@ -192,7 +193,13 @@ impl History {
         let Ok(records) = record_files(cfg) else { return };
         let mut files = Vec::new();
         for (date, entry) in records {
-            let Ok(meta) = entry.metadata() else { return };
+            let meta = match entry.metadata() {
+                Ok(meta) => meta,
+                Err(e) => {
+                    eprintln!("无法读取日文件大小，跳过清理 {}：{e}", entry.path().display());
+                    continue;
+                }
+            };
             total += meta.len();
             files.push((date, entry.path(), meta.len()));
         }
@@ -204,7 +211,9 @@ impl History {
 
         // 按日期升序，先删最旧的
         files.sort_by_key(|(d, _, _)| *d);
-        let keep_from = Local::now().date_naive() - ChronoDuration::days(7);
+        let today = Local::now().date_naive();
+        let keep_from = today - ChronoDuration::days(7);
+        let archive_from = crate::backup::first_archive_day(today);
         let mut now_total = total;
 
         for (date, path, size) in files {
@@ -214,11 +223,40 @@ impl History {
             if date >= keep_from {
                 break;
             }
+            // 只在即将清理仍应有月归档的采样时比对，避免覆盖任一版本。
+            if date >= archive_from && path == cfg.history_path(date) {
+                let archived = archived_history_path(cfg, date);
+                if let Err(e) = verify_archive(&path, &archived) {
+                    eprintln!(
+                        "保留采样 {}，无法确认月归档 {}：{e:#}",
+                        path.display(), archived.display()
+                    );
+                    continue;
+                }
+            }
             if std::fs::remove_file(&path).is_ok() {
                 now_total = now_total.saturating_sub(size);
             }
         }
     }
+}
+
+fn verify_archive(src: &Path, archived: &Path) -> Result<()> {
+    anyhow::ensure!(archived.symlink_metadata()?.is_file(), "归档不是普通文件");
+    let mut original = std::fs::File::open(src)?;
+    let mut copy = std::fs::File::open(archived)?;
+    anyhow::ensure!(original.metadata()?.len() == copy.metadata()?.len(), "文件长度不同");
+    let mut a = [0; 8192];
+    let mut b = [0; 8192];
+    loop {
+        let n = original.read(&mut a)?;
+        if n == 0 {
+            break;
+        }
+        copy.read_exact(&mut b[..n])?;
+        anyhow::ensure!(a[..n] == b[..n], "文件内容不同");
+    }
+    Ok(())
 }
 
 fn read_day(cfg: &Config, day: NaiveDate) -> Vec<Point> {
@@ -245,6 +283,10 @@ fn history_file(cfg: &Config, day: NaiveDate) -> PathBuf {
     if live.try_exists().unwrap_or(true) {
         return live;
     }
+    archived_history_path(cfg, day)
+}
+
+fn archived_history_path(cfg: &Config, day: NaiveDate) -> PathBuf {
     cfg.data_dir.join("backups").join(format!("monthly-{}", day.format("%Y-%m")))
         .join(format!("history-{day}.csv"))
 }
@@ -362,7 +404,7 @@ pub fn period(cfg: &Config, start: Option<NaiveDate>, end: NaiveDate, max: usize
 /// 以账本中的秒级边界读取，不把下一周期的插线电压跳升计为放电终点。
 pub fn cycle(cfg: &Config, id: u64, max: usize) -> Option<Value> {
     let row = util::read_rows(&cfg.cycles_path()).into_iter()
-        .find(|r| r.len() >= 12 && r[0].parse::<u64>().ok() == Some(id))?;
+        .find(|r| crate::cycle::CycleStore::valid_row(r) && r[0].parse::<u64>().ok() == Some(id))?;
     let from = row[2].parse::<i64>().ok()?;
     let end = row[5].parse::<i64>().ok()?;
     if end <= from { return None; }
@@ -446,6 +488,66 @@ mod tests {
             online: true,
             read_ms: 2,
         }
+    }
+
+    #[test]
+    fn purge_preserves_late_samples_without_overwriting_the_archive() {
+        let mut c = cfg("late-samples");
+        let today = Local::now().date_naive();
+        let day = today - ChronoDuration::days(12);
+        let src = c.history_path(day);
+        util::append_line(&src, "initial").unwrap();
+        crate::backup::run(&c, &c, today).unwrap();
+        util::append_line(&src, "late").unwrap();
+        crate::backup::run(&c, &c, today).unwrap();
+        c.data_max_mb = 16;
+        std::fs::File::create(c.sessions_path()).unwrap().set_len(16 * 1024 * 1024).unwrap();
+        History::purge(&c);
+
+        let archive = archived_history_path(&c, day);
+        assert_eq!(std::fs::read_to_string(&src).unwrap(), "initial\nlate\n");
+        assert_eq!(std::fs::read_to_string(archive).unwrap(), "initial\n");
+        std::fs::remove_dir_all(c.data_dir).unwrap();
+    }
+
+    #[test]
+    fn purge_skips_unverified_days_but_continues_with_safe_files() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use chrono::{Datelike, Months};
+        let mut c = cfg("archive-check");
+        c.data_max_mb = 0;
+        let first = Local::now().date_naive().with_day(1).unwrap() - Months::new(11);
+        let days = [-1, 0, 1, 2, 3, 4].map(|n| first + ChronoDuration::days(n));
+        let [expired, missing, truncated, different, unreadable, identical] = days;
+        let archive = |date| archived_history_path(&c, date);
+        let bytes = vec![b'x'; 20_000];
+        for date in days {
+            let path = c.history_path(date);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, &bytes).unwrap();
+        }
+        std::fs::create_dir_all(archive(missing).parent().unwrap()).unwrap();
+        std::fs::write(archive(truncated), &bytes[..100]).unwrap();
+        let mut altered = bytes.clone();
+        altered[19_999] = b'y';
+        std::fs::write(archive(different), &altered).unwrap();
+        std::fs::write(archive(unreadable), &bytes).unwrap();
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(0)
+            .open(archive(unreadable)).unwrap();
+        std::fs::write(archive(identical), &bytes).unwrap();
+        util::append_line(&c.events_path(identical), "event").unwrap();
+        History::purge(&c);
+        drop(lock);
+
+        for date in [missing, truncated, different, unreadable] {
+            assert_eq!(std::fs::read(c.history_path(date)).unwrap(), bytes);
+        }
+        assert!(!c.history_path(expired).exists());
+        assert!(!c.history_path(identical).exists());
+        assert!(!c.events_path(identical).exists());
+        assert_eq!(std::fs::read(archive(different)).unwrap(), altered);
+        assert_eq!(std::fs::read(archive(identical)).unwrap(), bytes);
+        std::fs::remove_dir_all(c.data_dir).unwrap();
     }
 
     #[test]
