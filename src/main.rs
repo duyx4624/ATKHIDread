@@ -23,7 +23,6 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use chrono::Local;
-use serde_json::Value;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, BOOL, ERROR_ALREADY_EXISTS, HANDLE};
 use windows::Win32::Storage::FileSystem::{
@@ -57,10 +56,7 @@ fn run() -> Result<()> {
         "once" => cmd_once(rest),
         "list" => cmd_list(rest),
         "probe" => cmd_probe(rest),
-        "sessions" => cmd_sessions(rest),
-        "cycles" => cmd_cycles(rest),
-        "daily" => cmd_daily(rest),
-        "history" => cmd_history(rest),
+        "sessions" | "cycles" | "daily" | "history" => cmd_query(cmd, rest),
         "autostart" => cmd_autostart(rest),
         "--install-autostart" => cmd_autostart(&[String::from("install")]),
         "--uninstall-autostart" => cmd_autostart(&[String::from("uninstall")]),
@@ -287,150 +283,26 @@ fn cmd_probe(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn cmd_sessions(args: &[String]) -> Result<()> {
+fn cmd_query(cmd: &str, args: &[String]) -> Result<()> {
     let cfg = Config::load_readonly(args)?;
-    let day = arg_value(args, "--day");
+    let days = arg_value(args, "--days").and_then(|s| s.parse::<i64>().ok());
+    if cmd == "history" {
+        for row in history::history_csv(&cfg, days.unwrap_or(7)) {
+            print!("{row}");
+        }
+        return Ok(());
+    }
 
-    // 只读构造：查询命令不得归档会话、不得删状态文件（审查 P1-01）
+    // 离线查询不得触发过期会话或周期归档。
     let app = App::new_readonly(cfg)?;
-    let v = app.sessions_json(day.as_deref(), Local::now());
-
-    println!(
-        "{} 共 {} 段，唤醒 {} 次，当日在线 {}",
-        v["day"].as_str().unwrap_or("-"),
-        v["count"].as_u64().unwrap_or(0),
-        v["wake_count"],
-        v["online_text"].as_str().unwrap_or("-")
-    );
-    for s in v["sessions"].as_array().cloned().unwrap_or_default() {
-        println!(
-            "  {} → {}  当日 {:>7}  {}",
-            short_hm(&s["wake_at"]),
-            short_hm(&s["sleep_at"]),
-            s["online_text"].as_str().unwrap_or("-"),
-            s["end_reason"].as_str().unwrap_or("-")
-        );
-    }
-    Ok(())
-}
-
-fn cmd_cycles(args: &[String]) -> Result<()> {
-    let cfg = Config::load_readonly(args)?;
-    let limit = arg_value(args, "--limit")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(10);
-    let app = App::new_readonly(cfg)?;
-    let v = app.cycles_json(limit);
-
-    if let Some(cur) = v.get("current").filter(|c| !c.is_null()) {
-        let tail = if cur["pending"].as_bool().unwrap_or(false) {
-            "（已插线，待防抖确认）"
-        } else {
-            ""
-        };
-        println!(
-            "进行中：{} 起，已放电 {}（在线 {}，起点 {}%，{}）{tail}",
-            short_dt(&cur["start_at"]),
-            cur["elapsed_text"].as_str().unwrap_or("-"),
-            cur["online_text"].as_str().unwrap_or("-"),
-            num(&cur["start_level"]),
-            cur["quality"].as_str().unwrap_or("-")
-        );
-    }
-    if let Some(ch) = v.get("charge").filter(|c| !c.is_null()) {
-        println!(
-            "充电中：{} 起，已充 {}（在线 {}，起点 {}%）",
-            short_dt(&ch["start_at"]),
-            ch["elapsed_text"].as_str().unwrap_or("-"),
-            ch["online_text"].as_str().unwrap_or("-"),
-            num(&ch["start_level"]),
-        );
-    }
-    if v["current"].is_null() && v["charge"].is_null() {
-        println!("当前没有进行中的周期（等下一次拔线或插线开始）");
-    }
-
-    for c in v["history"].as_array().cloned().unwrap_or_default() {
-        // 失联收尾的周期没有结束电量，显示 — 而不是 0
-        let end = c["end_level"]
-            .as_u64()
-            .map(|x| format!("{x}%"))
-            .unwrap_or_else(|| "—".into());
-        let kind = if c["kind"] == "charge" { "充" } else { "放" };
-        println!(
-            "  [{kind}]#{} {} → {}  {:>7}（在线 {}）  {}%→{}  {}",
-            c["cycle_id"],
-            short_dt(&c["start_at"]),
-            short_dt(&c["end_at"]),
-            c["duration_text"].as_str().unwrap_or("-"),
-            c["online_text"].as_str().unwrap_or("-"),
-            num(&c["start_level"]),
-            end,
-            c["quality"].as_str().unwrap_or("-")
-        );
-    }
-
-    if let Some(st) = v.get("stats").filter(|s| !s.is_null()) {
-        println!(
-            "统计：{} 个合格周期，平均 {}，最佳 {}，最差 {}",
-            st["count"],
-            st["avg_duration_text"].as_str().unwrap_or("-"),
-            st["best"].as_str().unwrap_or("-"),
-            st["worst"].as_str().unwrap_or("-")
-        );
-    } else {
-        println!("统计：还没有满电出发的周期");
-    }
-    Ok(())
-}
-
-fn cmd_daily(args: &[String]) -> Result<()> {
-    let cfg = Config::load_readonly(args)?;
-    let days = arg_value(args, "--days")
-        .and_then(|s| s.parse::<i64>().ok())
-        .unwrap_or(14);
-    let app = App::new_readonly(cfg)?;
-    let v = app.daily_json(None, days, Local::now());
-
-    println!("日期        唤醒  在线    首次   末次   电量 首/末/低/高  有线");
-    for d in v["days"].as_array().cloned().unwrap_or_default() {
-        println!(
-            "{}  {:>3}  {:>6}  {:>5}  {:>5}   {}/{}/{}/{}   {}",
-            d["date"].as_str().unwrap_or("-"),
-            d["sessions"],
-            d["online_text"].as_str().unwrap_or("-"),
-            d["first_wake"].as_str().unwrap_or("--:--"),
-            d["last_sleep"].as_str().unwrap_or("--:--"),
-            num(&d["level"]["first"]),
-            num(&d["level"]["last"]),
-            num(&d["level"]["min"]),
-            num(&d["level"]["max"]),
-            crate::util::dur_text(d["wired_s"].as_i64().unwrap_or(0)),
-        );
-    }
-    Ok(())
-}
-
-fn cmd_history(args: &[String]) -> Result<()> {
-    let cfg = Config::load_readonly(args)?;
-    let days = arg_value(args, "--days")
-        .and_then(|s| s.parse::<i64>().ok())
-        .unwrap_or(7);
     let now = Local::now();
-    let points = history::History::load_range(&cfg, now - chrono::Duration::days(days), now);
-
-    println!("ts,ts_unix,level,wired,link,read_ms");
-    for p in points {
-        println!(
-            "{},{},{},{},{},{}",
-            util::rfc3339(p.at),
-            util::unix(p.at),
-            p.level.map(|v| v.to_string()).unwrap_or_default(),
-            if p.wired { 1 } else { 0 },
-            if p.online { "online" } else { "offline" },
-            p.read_ms
-        );
-    }
+    let data = match cmd {
+        "sessions" => app.sessions_json(arg_value(args, "--day").as_deref(), now),
+        "cycles" => app.cycles_json(arg_value(args, "--limit").and_then(|s| s.parse().ok()).unwrap_or(10)),
+        "daily" => app.daily_json(None, days.unwrap_or(14), now),
+        _ => unreachable!(),
+    };
+    println!("{}", serde_json::to_string_pretty(&data)?);
     Ok(())
 }
 
@@ -466,28 +338,6 @@ fn arg_value(args: &[String], key: &str) -> Option<String> {
         .position(|a| a == key)
         .and_then(|i| args.get(i + 1))
         .cloned()
-}
-
-fn short_hm(v: &Value) -> String {
-    v.as_str()
-        .and_then(|s| s.get(11..16))
-        .unwrap_or("--")
-        .to_string()
-}
-
-fn short_dt(v: &Value) -> String {
-    match v.as_str() {
-        Some(s) if s.len() >= 16 => format!("{} {}", &s[5..10], &s[11..16]),
-        _ => "--".into(),
-    }
-}
-
-fn num(v: &Value) -> String {
-    if v.is_null() {
-        "--".into()
-    } else {
-        v.to_string()
-    }
 }
 
 // ---------------------------------------------------------------------------

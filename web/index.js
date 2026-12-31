@@ -3,7 +3,6 @@ function fieldLabel(el){
   const t=node&&node.nodeValue?node.nodeValue.trim():'';
   return t||el.dataset.key;
 }
-const numKeys=new Set(['port','sleep_s','tick_s','offline_after_fails','history_interval_s','data_max_mb','cycle_full_level','cycle_debounce_min','cycle_dead_hours','read_timeout_ms','read_deadline_ms','retries']);
 const fields=[...document.querySelectorAll('[data-key]')];
 const $=id=>document.getElementById(id);
 function toast(text,err){const t=$('toast');t.textContent=text;t.className='show'+(err?' err':'');clearTimeout(t._t);t._t=setTimeout(()=>t.className='',4000);}
@@ -23,7 +22,6 @@ async function loadConfig(){
       label.lastChild.textContent=unknown?' 开机自启（状态未知，请刷新重试）':' 开机自启（登录时静默启动）';
     }
     else if(el.type==='checkbox') el.checked=!!c[k];
-    else if(k==='pids') el.value=(c[k]||[]).join(',');
     else if(el.tagName==='SELECT'){
       // 配置文件里可能是下拉框没有预设的值（如 45s），补一个选项再选中，
       // 否则浏览器会落到第一项，保存时被静默改成 30s
@@ -120,7 +118,7 @@ function renderInsights(info){
 }
 async function loadStatus(){
   try{
-    const r=await fetch('/battery',{cache:'no-store'});
+    const r=await fetch('/battery',{cache:'no-store',signal:AbortSignal.timeout?.(5000)});
     const b=await r.json();
     batteryStatus=b;
     renderEstimate();
@@ -189,8 +187,7 @@ $('f').addEventListener('submit',async e=>{
     const k=el.dataset.key;
     if(k==='autostart'&&el.disabled) continue;
     if(el.type==='checkbox') body[k]=el.checked;
-    else if(k==='pids') body[k]=el.value.split(',').map(s=>s.trim()).filter(Boolean);
-    else if(numKeys.has(k)){
+    else if(el.type==='number'||k==='sleep_s'){
       const raw=el.value.trim(),num=Number(raw);
       if(raw===''||!Number.isFinite(num)){
         $('msg').textContent='「'+fieldLabel(el)+'」不能为空，请填数字';
@@ -237,7 +234,8 @@ $('f').addEventListener('submit',async e=>{
         if(jh.ok&&fresh){
           toast('已重启，设置生效');
           $('msg').textContent=j.autostart_error?'其他设置已生效。'+j.autostart_error:'已生效';
-          loadStatus(); return;
+          forcePanels=true;
+          refreshDashboard(); return;
         }
       }catch(_){}
     }
@@ -687,12 +685,18 @@ function cycleSummary(st){
 }
 async function loadPanels(){
   try{
+    const signal=AbortSignal.timeout?.(30000);
+    const get=async url=>{
+      const r=await fetch(url,{cache:'no-store',signal});
+      if(!r.ok)throw new Error(url+' HTTP '+r.status);
+      return r.json();
+    };
     const [h,d,w,cy]=await Promise.all([
-      fetch('/history?hours=168&max=2500',{cache:'no-store'}).then(r=>r.json()),
-      fetch('/daily?days=7',{cache:'no-store'}).then(r=>r.json()),
-      fetch('/week',{cache:'no-store'}).then(r=>r.json()),
+      get('/history?hours=168&max=2500'),
+      get('/daily?days=7'),
+      get('/week'),
       // 单独兜底：周期接口挂了不该让曲线和时段一起白屏
-      fetch('/cycles?limit=10',{cache:'no-store'}).then(r=>r.json()).catch(()=>null)
+      get('/cycles?limit=10').catch(()=>null)
     ]);
     renderInsights(cy?.insights ?? null);
     $('backup-status').textContent=cy?.backup_status || '暂时无法读取备份状态';
@@ -717,7 +721,33 @@ async function loadPanels(){
     }else{
       $('cycle-sum').textContent='周期记录读取失败';
     }
-  }catch(e){}
+    return !!cy;
+  }catch(e){ return false; }
+}
+
+// 状态每 5 秒更新。连接、周期或业务日切换时立即刷新历史，平时按采样刷新。
+let lastSample,lastView,lastRefresh=0,refreshing=false,loadingPanels=false,forcePanels=true;
+async function refreshDashboard(){
+  if(document.hidden||refreshing)return;
+  refreshing=true;
+  try{
+    await loadStatus();
+  }finally{ refreshing=false; }
+  if(document.hidden||loadingPanels)return;
+  const b=batteryStatus, now=Date.now();
+  const view=[businessKey(new Date(now)),b?.link?.state,b?.charge?.start_at,
+    b?.cycle?.start_at,b?.cycle?.pending,b?.cycle?.quality].join('|');
+  // 备份状态和滚动窗口不依赖新采样，前台最多等待 5 分钟。
+  const age=now-lastRefresh;
+  if(!forcePanels&&view===lastView&&age>=0&&age<300000&&
+    (age<60000||b?.updated_at===lastSample))return;
+  forcePanels=false;
+  lastRefresh=now;
+  lastView=view;
+  loadingPanels=true;
+  try{
+    lastSample=await loadPanels()?b?.updated_at:Symbol('retry');
+  }finally{ loadingPanels=false; }
 }
 const modal=$('modal'),modalBox=modal.querySelector('.modal-box');
 const reducedMotion=matchMedia('(prefers-reduced-motion: reduce)');
@@ -807,11 +837,13 @@ const _zoomRaw=_q.get('zoom');
 const _zoom=_zoomRaw==='usage'?'week':_zoomRaw;   // 兼容旧链接
 const _zoomR=_q.get('range');
 if(_zoom)setTimeout(()=>zoom(_zoom,_zoomR),400);
-loadPanels();
-setInterval(loadPanels,60000);
 loadConfig().catch(e=>toast('读取配置失败：'+e,true));
-loadStatus();
-setInterval(loadStatus,5000);
+document.addEventListener('visibilitychange',()=>{
+  forcePanels=true;
+  refreshDashboard();
+});
+refreshDashboard();
+setInterval(refreshDashboard,5000);
 
 // 说明统一移到页面顶层，避开卡片和折叠面板的裁剪。
 function installHelp(){

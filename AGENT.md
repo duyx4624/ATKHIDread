@@ -25,7 +25,7 @@ curl.exe http://127.0.0.1:8740/health
 - 启动服务先取得单实例锁，再绑定端口，然后加载并恢复账本。重启时先成功启动子进程，再释放互斥量。
 - 归档遵循「先追加成功，再清状态」。推进状态前要保留失败重试和启动按 ID 对账。`sessions`、`cycles`、`daily` 等只读命令不归档过期状态。
 - 会话时间用 `chrono::DateTime<Local>`，记录同时写 RFC3339 与 Unix 秒。逐日本地业务日边界统一由 `business_bounds` 计算，`/daily` 与 `/week` 要保持统计一致。
-- 配置项同时更新 `Config`、`to_json` 和 `check_raw`。HTTP 保存经 `SAVE_LOCK` 串行化，配置原子替换，注册表更新失败时回滚。自启注册命令为 `serve --autostart`，让数据目录随配置变更。
+- 数值配置项在 `Config` 的 `numeric_fields!` 中登记读写和校验，其他字段同步更新 `apply_json`、`to_json` 和 `check_raw`。HTTP 保存经 `SAVE_LOCK` 串行化，配置原子替换，注册表更新失败时回滚。自启注册命令为 `serve --autostart`，让数据目录随配置变更。
 - 新增接口时补单测或可复现的 `curl.exe` 命令。涉及实际行为的说明先核对源码，验证完成后再报告结果。
 
 ## 数据格式演进
@@ -38,8 +38,8 @@ hidread 是个人长期使用的工具，存量数据规模小。沿用日文件
 
 ## 旧账本工具
 
-- `pwsh tools/backfill-charges.ps1 -DryRun` 从历史采样预览补充电周期。正式写入会重新编号并同步进行中周期的 ID，先从托盘退出。
-- `pwsh tools/migrate-cycles.ps1 -DataDir <副本目录> -DryRun` 预览迁移。默认 fill 给 13 列放电行追加 discharge，12 列还要从 sessions.csv 补算在线秒数。回填和 adopt 前先完成迁移。adopt 只允许将放电周期接为进行中，已有进行中周期时须显式传 `-ReplaceCurrent`。
+- `pwsh tools/migrations/backfill-charges.ps1 -DryRun` 从历史采样预览补充电周期。正式写入会重新编号并同步进行中周期的 ID，先从托盘退出。
+- `pwsh tools/migrations/migrate-cycles.ps1 -DataDir <副本目录> -DryRun` 预览迁移。默认 fill 给 13 列放电行追加 discharge，12 列还要从 sessions.csv 补算在线秒数。回填和 adopt 前先完成迁移。adopt 只允许将放电周期接为进行中，已有进行中周期时须显式传 `-ReplaceCurrent`。
 - 两个脚本以无 BOM 的 UTF-8 写入，避免旧版 PowerShell 生成带 BOM 的 JSON 导致读取失败。
 
 ## 提交与协作

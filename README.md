@@ -51,27 +51,14 @@ hidread 是一个 Windows 托盘工具，用来记录 ATK 方案 2.4G 鼠标的�
 - 采样与事件按自然日存为 `records/YYYY/MM/` 下的 CSV，在线会话和充放电周期分别追加到 `sessions.csv` 和 `cycles.csv`。达到数据上限（默认 200 MB）时优先清理较早的采样和事件文件，保留近期文件与两个账本。
 - `backups/` 保留最近 6 份账本备份和本月及前 11 个月的采样归档，单独轮换。按日期查看曲线时，缺失的原文件可从月归档读取。
 
-如果数据目录顶层有 `history-YYYY-MM-DD.csv` 或 `events-YYYY-MM-DD.csv`，请先从托盘退出并备份数据。新版只读取新目录和现有月归档。首次启动新版前，在项目根目录运行以下命令。发布包中的脚本位于 exe 旁，使用时去掉 `tools/`。自定义数据目录请替换 `.\data`。
+如有旧版顶层日文件、旧周期账本或需要恢复备份，请先按[迁移与恢复说明](tools/migrations/README.md)在副本上核对。发布包仍随附两个迁移脚本。
 
-```powershell
-pwsh -File tools/migrate-records.ps1 -DataDir .\data -DryRun
-pwsh -File tools/migrate-records.ps1 -DataDir .\data
-```
+## 0.3.4 接口调整
 
-脚本只移动顶层日期有效的采样和事件文件，不改写内容。目标重名会在移动前中止，需先核对冲突文件。中途意外停止后可重新运行。
-
-周期账本只接受 14 列，充电快照需要独立编号。升级或恢复备份时，先退出程序并备份，在独立副本上按顺序预览和迁移。核对编号、时长和统计后再切换数据。发布包中的命令去掉 `tools/`。
-
-```powershell
-pwsh -File tools/migrate-cycles.ps1 -DataDir .\data -Mode fill -DryRun
-pwsh -File tools/migrate-cycles.ps1 -DataDir .\data -Mode fill
-pwsh -File tools/migrate-cycles.ps1 -DataDir .\data -Mode state -DryRun
-pwsh -File tools/migrate-cycles.ps1 -DataDir .\data -Mode state
-```
-
-只有确认是旧放电记录才执行 `fill`。13 列行只补 `discharge`，12 列行还需完整的 `sessions.csv` 补算在线秒数。怀疑截断时先核对备份，不能靠补列修复。只有快照而无账本时直接运行 `state`。它为旧充电起点分配新编号，起点电量保持未知，移除旧字段。已是当前格式的文件不会重写。回填或接续周期前先完成迁移。
-
-恢复时先退出程序并留存现有数据。将同一份周备份中的账本和状态 JSON 复制到空数据目录，按需从月归档复制采样 CSV 到对应的 `records/YYYY/MM/` 目录。若要恢复配置，把周备份中的 `config.json` 放到 exe 旁，并确认它指向要使用的数据目录。
+- `sessions`、`cycles`、`daily` 命令改为输出 JSON，`history` 仍输出 CSV。用 `hidread help` 查看参数。
+- 独立曲线页 `/chart` 已移除，可打开 [首页曲线详情](http://127.0.0.1:8731/?zoom=curve)。当前连接信息见 `/battery`，每日在线总时长见 `/daily`，不再提供 `/session` 和按小时统计的 `/usage`。
+- 移除 `/events` 查询，事件仍写入 `records/YYYY/MM/events-YYYY-MM-DD.csv`。
+- 监听地址、HID 匹配、读取超时与重试参数改在 `config.json` 中维护，网页保存会保留这些值。
 
 ## LiteMonitor
 

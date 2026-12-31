@@ -3,12 +3,12 @@
   把旧版 cycles.csv 迁移到新格式，或把某条已归档周期接成"进行中"。
 
   用法（先跑 -DryRun 看要改什么）：
-    pwsh tools\migrate-cycles.ps1 -DataDir .\data -DryRun
-    pwsh tools\migrate-cycles.ps1 -DataDir .\data -Mode fill                 # 12 列补 online_s 和 kind，13 列只补 kind
-    pwsh tools\migrate-cycles.ps1 -DataDir .\data -Mode fill -Recompute      # 连已有 online_s 一起按 sessions.csv 重算
-    pwsh tools\migrate-cycles.ps1 -DataDir .\data -Mode state                # 仅升级旧版充电快照，先完成 CSV 迁移
-    pwsh tools\migrate-cycles.ps1 -DataDir .\data -Mode adopt                # 把最后一条**放电**周期接成当前周期
-    pwsh tools\migrate-cycles.ps1 -DataDir .\data -Mode adopt -CycleId 12    # 指定 id（充电行会被拒绝）
+    pwsh tools\migrations\migrate-cycles.ps1 -DataDir .\data -DryRun
+    pwsh tools\migrations\migrate-cycles.ps1 -DataDir .\data -Mode fill                 # 12 列补 online_s 和 kind，13 列只补 kind
+    pwsh tools\migrations\migrate-cycles.ps1 -DataDir .\data -Mode fill -Recompute      # 连已有 online_s 一起按 sessions.csv 重算
+    pwsh tools\migrations\migrate-cycles.ps1 -DataDir .\data -Mode state                # 仅升级旧版充电快照，先完成 CSV 迁移
+    pwsh tools\migrations\migrate-cycles.ps1 -DataDir .\data -Mode adopt                # 把最后一条**放电**周期接成当前周期
+    pwsh tools\migrations\migrate-cycles.ps1 -DataDir .\data -Mode adopt -CycleId 12    # 指定 id（充电行会被拒绝）
 
   参数：
     -DataDir <路径>  必填，相对路径以 PowerShell 当前位置为准。state 可单独迁移没有账本的快照。

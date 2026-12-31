@@ -407,7 +407,7 @@ impl App {
                 }
             } else if g.sessions.resume_last_seen().is_some() {
                 // 重启后恢复的会话一直没应答：按最后观测收尾。
-                // 不收尾的话 `/daily`、`/session` 会把它一路算到当前时刻（审查 P2-06）
+                // 不收尾的话 `/daily`、`/week` 会把它一路算到当前时刻（审查 P2-06）
                 self.event(
                     "offline",
                     &format!("resume_no_reply fails={} silent={}s", g.link.fails, silent),
@@ -581,35 +581,6 @@ impl App {
         })
     }
 
-    pub fn session_json(&self, now: DateTime<Local>) -> Value {
-        // 只把内存字段拷出来，读文件的活儿放到锁外
-        let (online, fails, offline_since, start_at, store) = {
-            let g = self.inner.lock().unwrap();
-            (
-                g.link.online,
-                g.link.fails,
-                g.link.offline_since,
-                g.sessions.current().map(|x| x.wake_at),
-                g.sessions.clone(),
-            )
-        };
-        let online_s: i64 = store
-            .for_day(&self.cfg, business_today(now), now)
-            .iter()
-            .map(|(_, seconds)| seconds)
-            .sum();
-
-        json!({
-            "state": if online { "online" } else { "offline" },
-            "session_start_at": start_at.map(util::rfc3339),
-            "session_uptime_s": start_at.map(|t| (now - t).num_seconds()),
-            "session_uptime_text": start_at.map(|t| util::dur_text((now - t).num_seconds())),
-            "offline_since": offline_since.map(util::rfc3339),
-            "consecutive_fails": fails,
-            "today": { "online_s": online_s, "online_text": util::dur_text(online_s) },
-        })
-    }
-
     pub fn sessions_json(&self, day: Option<&str>, now: DateTime<Local>) -> Value {
         let today = business_today(now);
         let date = match day {
@@ -666,9 +637,8 @@ impl App {
         // 业务日边界逐日按本地 04:00 换算：夏令时切换日相邻边界不是 86400 秒，
         // 用固定步进会让后面的列整体偏移（审查 P2-09）
         let bounds = business_bounds(start_date, days);
-        let win_to = bounds[days as usize];
-        // 只读一次 CSV，派生"合并区间（画图）"与"原始区间（统计）"两个视图
-        let raw = store.spans_between(&self.cfg, bounds[0], win_to, now);
+        let mut raw = Vec::new();
+        let stats = store.day_stats(&self.cfg, &bounds, now, (!summary).then_some(&mut raw));
         let (from_h, to_h) = if summary { (0, 24) } else {
             SessionStore::active_range(&bounds, &raw)
         };
@@ -678,8 +648,7 @@ impl App {
 
         let mut days_out = Vec::new();
         let mut total = 0i64;
-        let mut cursor = 0;
-        for i in 0..days as usize {
+        for (i, day) in stats.into_iter().enumerate() {
             let d0 = bounds[i];
             let d1 = bounds[i + 1];
             let mut items: Vec<Value> = Vec::new();
@@ -690,17 +659,7 @@ impl App {
                     items.push(json!([x, y]));
                 }
             }
-            let mut day_total = 0i64;
-            while cursor < raw.len() && raw[cursor].1 <= d0 {
-                cursor += 1;
-            }
-            for (a, b) in raw[cursor..].iter().take_while(|(a, _)| *a < d1) {
-                let x = (*a).max(d0);
-                let y = (*b).min(d1);
-                if y > x {
-                    day_total += y - x;
-                }
-            }
+            let day_total = day.online;
             total += day_total;
             days_out.push(json!({
                 "date": (start_date + CDur::days(i as i64)).format("%Y-%m-%d").to_string(),
@@ -721,11 +680,6 @@ impl App {
             "days": days_out,
             "total_s": total,
         })
-    }
-
-    pub fn usage_json(&self, days: i64, now: DateTime<Local>) -> Value {
-        let store = { self.inner.lock().unwrap().sessions.clone() };
-        json!({ "days": store.usage(&self.cfg, days, now) })
     }
 
     pub fn history_json(&self, hours: i64, max_points: usize) -> Value {

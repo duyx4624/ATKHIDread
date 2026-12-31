@@ -1,7 +1,7 @@
 #Requires -Version 7.0
 $ErrorActionPreference = 'Stop'
-$tool = Join-Path $PSScriptRoot '../tools/migrate-cycles.ps1'
-$backfill = Join-Path $PSScriptRoot '../tools/backfill-charges.ps1'
+$tool = Join-Path $PSScriptRoot '../tools/migrations/migrate-cycles.ps1'
+$backfill = Join-Path $PSScriptRoot '../tools/migrations/backfill-charges.ps1'
 $dir = Join-Path ([IO.Path]::GetTempPath()) ("hidread-tools-" + [guid]::NewGuid())
 $csv = Join-Path $dir 'cycles.csv'
 $json = Join-Path $dir 'cycle-state.json'
@@ -83,6 +83,10 @@ try {
         & $tool -DataDir .\data -Mode fill -Force
         Assert-Result ([IO.File]::ReadAllText("$dir/shell/data/cycles.csv") -ceq "$second,discharge") 'relative directory'
         Assert-Result ([IO.File]::ReadAllText("$dir/process/data/cycles.csv") -ceq $second) 'wrong ledger changed'
+        Assert-Rejected { & $backfill -DataDir .\data -Force }
+        Assert-Result ([IO.File]::ReadAllText("$dir/shell/data/cycles.csv") -ceq "$second,discharge") 'missing records changed ledger'
+        Copy-Item -LiteralPath "$dir/records" -Destination "$dir/shell/data" -Recurse
+        & $backfill -DataDir .\data -DryRun
         Assert-Rejected { & $tool -DryRun }
     } finally {
         [Environment]::CurrentDirectory = $saved

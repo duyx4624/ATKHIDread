@@ -54,7 +54,8 @@ test('业务周日均包含已经开始的闲置日，排除未来日期', async
       getElementById: id => ui[id] ??= {addEventListener() {}},
       querySelectorAll: () => [], addEventListener() {}
     },
-    fetch: async url => ({json: async () => url === '/week' ? week : {days: [], stats: {}}})
+    AbortSignal,
+    fetch: async url => ({ok:true,json: async () => url === '/week' ? week : {days: [], stats: {}}})
   });
   vm.runInContext(explore + '\n' + index, page);
   for (const fn of ['renderInsights', 'drawCurve', 'fitOn', 'renderDaily', 'drawWeek', 'hourLabel']) {
@@ -99,7 +100,7 @@ async function submit(post, health = []) {
     }
   });
   vm.runInContext(index, page);
-  page.toast = page.loadStatus = () => {};
+  page.toast = page.refreshDashboard = () => {};
   const task = ui.f.submit({preventDefault() {}}).finally(() => { done = true; });
   assert.equal(ui.save.disabled, true);
   // 每次推进到最近的定时器，留出机会让 fetch 和 json 的微任务执行完。
@@ -148,4 +149,48 @@ test('变更地址不轮询旧地址', async () => {
   const result = await submit({...restart, next_url: 'http://127.0.0.1:8740/'});
   assert.equal(result.calls, 0);
   assert.match(result.message, /已保存.*8740.*确认/);
+});
+
+test('隐藏时停止轮询，前台按采样、离线状态和业务日刷新，失败后重试', async () => {
+  let time = new Date('2026-12-21T03:55:00').getTime(), polls = 0, loads = 0;
+  const document = {hidden:true, querySelectorAll:()=>[], addEventListener(){},
+    getElementById:()=>({addEventListener(){}})};
+  const b = {updated_at:'first',link:{state:'online'}};
+  const page = vm.createContext({document,b,Date:class extends Date {static now(){return time;}}});
+  vm.runInContext(explore + '\n' + index + '\nbatteryStatus=b;',page);
+  page.loadStatus = async () => {polls++;};
+  page.loadPanels = async () => ++loads !== 2;
+  await page.refreshDashboard();
+  assert.equal(polls,0);
+  document.hidden=false;
+  await page.refreshDashboard();
+  time+=60000;
+  await page.refreshDashboard();
+  assert.equal(loads,1);
+  b.updated_at='second';
+  await page.refreshDashboard();
+  assert.equal(loads,2);
+  time+=60000;
+  await page.refreshDashboard();
+  assert.equal(loads,3);
+  b.link.state='offline';
+  b.charge={start_at:'2026-12-21T02:00:00'};
+  await page.refreshDashboard();
+  assert.equal(loads,4);
+  time+=180000;
+  await page.refreshDashboard();
+  assert.equal(loads,5);
+  vm.runInContext('forcePanels=true',page);
+  await page.refreshDashboard();
+  assert.equal(loads,6);
+  // 离线期间仍可能归档充电周期，且备份状态、滚动窗口独立于采样变化。
+  b.charge=null;
+  await page.refreshDashboard();
+  assert.equal(loads,7);
+  time+=299000;
+  await page.refreshDashboard();
+  assert.equal(loads,7);
+  time+=1000;
+  await page.refreshDashboard();
+  assert.equal(loads,8);
 });

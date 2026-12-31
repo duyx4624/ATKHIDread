@@ -18,7 +18,7 @@ use tiny_http::{Header, Method, Request, Response, Server};
 use crate::app::App;
 use crate::autostart;
 use crate::config::Config;
-use crate::history::History;
+use crate::history::history_csv;
 use crate::util;
 
 type Body = Response<Cursor<Vec<u8>>>;
@@ -108,9 +108,7 @@ fn handle(mut request: Request, app: &App) {
             "/cycles.js" => asset(include_str!("../web/cycles.js"), "text/javascript"),
             "/explore.js" => asset(include_str!("../web/explore.js"), "text/javascript"),
             "/index.js" => asset(include_str!("../web/index.js"), "text/javascript"),
-            "/chart.css" => asset(include_str!("../web/chart.css"), "text/css"),
             "/curve.js" => asset(include_str!("../web/curve.js"), "text/javascript"),
-            "/chart.js" => asset(include_str!("../web/chart.js"), "text/javascript"),
             "/battery" => {
                 let (code, v) = app.battery_json();
                 json_resp(code, &v)
@@ -125,7 +123,6 @@ fn handle(mut request: Request, app: &App) {
                 }
             }
             "/raw" => json_resp(200, &app.raw_json()),
-            "/session" => json_resp(200, &app.session_json(Local::now())),
             "/sessions" => {
                 json_resp(200, &app.sessions_json(q.get("day").map(String::as_str), Local::now()))
             }
@@ -179,11 +176,7 @@ fn handle(mut request: Request, app: &App) {
             }
             "/history.csv" => {
                 let days = int_param(&q, "days", 7, 1, 30);
-                csv_resp(history_csv(&app.cfg, days), "hidread-history.csv")
-            }
-            "/events" => {
-                let days = int_param(&q, "days", 7, 1, 30);
-                json_resp(200, &events_json(&app.cfg, days))
+                csv_resp(history_csv(&app.cfg, days).collect(), "hidread-history.csv")
             }
             "/cycles" => {
                 let limit = if q.get("limit").is_some_and(|v| v == "all") {
@@ -194,10 +187,6 @@ fn handle(mut request: Request, app: &App) {
                 json_resp(200, &app.cycles_json(limit))
             }
             "/api/config" => json_resp(200, &config_json(app)),
-            "/usage" => {
-                let days = int_param(&q, "days", 14, 1, 90);
-                json_resp(200, &app.usage_json(days, Local::now()))
-            }
             "/week" => {
                 let start = q.get("start").map(String::as_str);
                 if start.is_some_and(|s| calendar_date(s).is_none()) {
@@ -206,16 +195,12 @@ fn handle(mut request: Request, app: &App) {
                 let days = int_param(&q, "days", 7, 1, 366);
                 json_resp(200, &app.week_json(start, days, Local::now()))
             }
-            "/chart" => {
-                let hours = int_param(&q, "hours", 24, 1, 24 * 30);
-                html_resp(chart_html(hours))
-            }
             _ => json_resp(
                 404,
                 &json!({"error": "未知路径", "paths": [
-                    "/", "/battery", "/health", "/raw", "/session", "/sessions", "/daily",
-                    "/history", "/history.csv", "/daily.csv", "/events", "/cycles",
-                    "/usage", "/week", "/api/config", "/chart"
+                    "/", "/battery", "/health", "/raw", "/sessions", "/daily",
+                    "/history", "/history.csv", "/daily.csv", "/cycles",
+                    "/week", "/api/config"
                 ]}),
             ),
         }
@@ -560,26 +545,6 @@ fn header(name: &str, value: &str) -> Header {
     Header::from_bytes(name.as_bytes(), value.as_bytes()).expect("header")
 }
 
-fn history_csv(cfg: &Config, days: i64) -> String {
-    let now = Local::now();
-    let from = now - chrono::Duration::days(days);
-    let points = History::load_range(cfg, from, now);
-
-    let mut out = String::from("ts,ts_unix,level,wired,link,read_ms\n");
-    for p in points {
-        out.push_str(&format!(
-            "{},{},{},{},{},{}\n",
-            util::rfc3339(p.at),
-            util::unix(p.at),
-            p.level.map(|v| v.to_string()).unwrap_or_default(),
-            if p.wired { 1 } else { 0 },
-            if p.online { "online" } else { "offline" },
-            p.read_ms
-        ));
-    }
-    out
-}
-
 fn daily_csv(v: &Value) -> String {
     let mut out = String::from(
         "date,sessions,online_s,online_text,offline_s,first_wake,last_sleep,longest_s,level_first,level_last,level_min,level_max,wired_s\n",
@@ -615,33 +580,8 @@ fn opt(v: &Value) -> String {
     }
 }
 
-fn events_json(cfg: &Config, days: i64) -> Value {
-    let today = Local::now().date_naive();
-    let mut items = Vec::new();
-
-    for offset in (0..days.max(1)).rev() {
-        let date = today - chrono::Duration::days(offset);
-        let path = cfg.events_path(date);
-        for row in util::read_rows(&path) {
-            if row.len() < 4 || row[0] == "ts" {
-                continue;
-            }
-            let Ok(ts) = row[1].parse::<i64>() else {
-                continue;
-            };
-            items.push(json!({"t": ts, "at": row[0], "event": row[2], "detail": row[3]}));
-        }
-    }
-
-    json!({"count": items.len(), "events": items})
-}
-
 // 静态资源由编译器嵌入，部署时只需 exe。
 const SETTINGS_HTML: &str = include_str!("../web/index.html");
-
-fn chart_html(hours: i64) -> String {
-    include_str!("../web/chart.html").replace("{hours}", &hours.clamp(1, 24 * 30).to_string())
-}
 
 #[cfg(test)]
 mod tests {
@@ -722,16 +662,10 @@ mod tests {
         let week = app.week_json(Some(&date), 1, now);
         let list = app.sessions_json(None, now);
         let prev = app.sessions_json(Some("2026-12-30"), now);
-        let usage = app.usage_json(1, now);
-        let today = app.session_json(now);
         std::fs::remove_dir_all(&app.cfg.data_dir).unwrap();
         assert_eq!(daily["days"][0]["online_s"], 3480);
         assert!(daily_csv(&daily).contains(&format!("{date},1,3480,")));
         assert_eq!(week["total_s"], 3480);
-        assert_eq!(today["today"]["online_s"], 3480);
-        assert_eq!(usage["days"][0]["date"], date);
-        assert_eq!(usage["days"][0]["total_s"], 3480);
-        assert_eq!(usage["days"][0]["hours"][0], 58);
         assert_eq!(list["day"], date);
         assert_eq!(list["online_s"], 3480);
         assert_eq!(list["count"], 2);

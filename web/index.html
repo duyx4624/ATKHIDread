@@ -138,7 +138,6 @@
   </div></fieldset>
 
   <fieldset class="service"><legend>服务</legend><div class="grid">
-    <label>监听地址<input type="text" data-key="bind" placeholder="127.0.0.1"></label>
     <label>端口<input type="number" data-key="port" min="1" max="65535"></label>
     <div class="field directory"><div class="field-name"><label for="cfg-data_dir">数据目录</label>
       <button type="button" class="help" aria-label="数据目录说明" aria-describedby="help-data_dir">?</button></div>
@@ -158,18 +157,6 @@
     <label class="check"><input type="checkbox" data-key="tray"> 显示托盘图标</label>
     <label class="check"><input type="checkbox" data-key="autostart"> 开机自启（登录时静默启动）</label>
   </div></fieldset>
-
-  <details><summary>高级（HID 匹配与超时）</summary><div class="grid">
-    <label>VID<input type="text" data-key="vid"></label>
-    <div class="field"><div class="field-name"><label for="cfg-pids">PID 列表</label>
-      <button type="button" class="help" aria-label="PID 列表说明" aria-describedby="help-pids">?</button></div>
-      <input type="text" id="cfg-pids" aria-describedby="help-pids" data-key="pids">
-      <span class="hint" hidden id="help-pids" role="tooltip">逗号分隔，无线,有线</span></div>
-    <label>UsagePage<input type="text" data-key="usage_page"></label>
-    <label>单次读超时（ms）<input type="number" data-key="read_timeout_ms" min="10" max="5000"></label>
-    <label>单轮预算（ms）<input type="number" data-key="read_deadline_ms" min="50" max="10000"></label>
-    <label>重试次数<input type="number" data-key="retries" min="1" max="10"></label>
-  </div></details>
 
   <div class="actions">
     <button type="submit" id="save">保存并重启</button>

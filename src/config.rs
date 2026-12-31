@@ -103,14 +103,53 @@ impl Default for Config {
     }
 }
 
+// 每个数值字段只登记一次，读文件、检查网页输入和回写配置使用同一组键。
+macro_rules! numeric_fields {
+    ($($field:ident => ($label:literal, $range:ident)),+ $(,)?) => {
+        fn apply_numbers(&mut self, v: &Value) {
+            $(
+                if let Some(n) = v.get(stringify!($field)).and_then(Value::as_u64) {
+                    let value = clamp_to(n, limits::$range);
+                    // 文件中的无效端口保留原值，避免改为另一个监听端口。
+                    if stringify!($field) != "port" || value == n {
+                        self.$field = value as _;
+                    }
+                }
+            )+
+        }
+
+        fn check_numbers(v: &Value) -> Result<()> {
+            $(
+                num_range(v.get(stringify!($field)), stringify!($field), $label, limits::$range)?;
+            )+
+            Ok(())
+        }
+
+        fn numbers_json(&self) -> Value {
+            serde_json::json!({ $( (stringify!($field)): self.$field ),+ })
+        }
+    };
+}
+
 impl Config {
+    numeric_fields! {
+        port => ("端口", PORT),
+        tick_s => ("采样节拍（秒）", TICK_S),
+        sleep_s => ("休眠档位（秒）", SLEEP_S),
+        offline_after_fails => ("判离线失败次数", OFFLINE_FAILS),
+        history_interval_s => ("历史基线间隔（秒）", HISTORY_INTERVAL_S),
+        data_max_mb => ("数据上限（MB）", DATA_MAX_MB),
+        cycle_full_level => ("满充判定电量", CYCLE_FULL_LEVEL),
+        cycle_debounce_min => ("插拔防抖（分钟）", CYCLE_DEBOUNCE_MIN),
+        cycle_dead_hours => ("失联判定时长（小时）", CYCLE_DEAD_HOURS),
+        read_timeout_ms => ("单次读超时（毫秒）", READ_TIMEOUT_MS),
+        read_deadline_ms => ("单轮预算（毫秒）", READ_DEADLINE_MS),
+        retries => ("重试次数", RETRIES),
+    }
+
     /// `args` 不含程序名与子命令。
     pub fn load(args: &[String]) -> Result<Self> {
-        let mut cfg = Config::default();
-
-        if let Some(v) = read_config_file() {
-            cfg.apply_json(&v);
-        }
+        let mut cfg = Self::load_file_only();
         cfg.apply_env();
         cfg.apply_args(args)?;
 
@@ -155,38 +194,7 @@ impl Config {
         if let Some(s) = v.get("bind").and_then(Value::as_str) {
             self.bind = s.to_string();
         }
-        if let Some(n) = v.get("port").and_then(Value::as_u64) {
-            // 不用 `as u16`：70000 会被截成 4464、65536 会截成 0（随机端口）
-            if let Ok(p) = u16::try_from(n) {
-                if p > 0 {
-                    self.port = p;
-                }
-            }
-        }
-        if let Some(n) = v.get("tick_s").and_then(Value::as_u64) {
-            self.tick_s = clamp_to(n, limits::TICK_S);
-        }
-        if let Some(n) = v.get("sleep_s").and_then(Value::as_u64) {
-            self.sleep_s = clamp_to(n, limits::SLEEP_S);
-        }
-        if let Some(n) = v.get("offline_after_fails").and_then(Value::as_u64) {
-            self.offline_after_fails = clamp_to(n, limits::OFFLINE_FAILS) as u32;
-        }
-        if let Some(n) = v.get("history_interval_s").and_then(Value::as_u64) {
-            self.history_interval_s = clamp_to(n, limits::HISTORY_INTERVAL_S);
-        }
-        if let Some(n) = v.get("data_max_mb").and_then(Value::as_u64) {
-            self.data_max_mb = clamp_to(n, limits::DATA_MAX_MB);
-        }
-        if let Some(n) = v.get("cycle_full_level").and_then(Value::as_u64) {
-            self.cycle_full_level = clamp_to(n, limits::CYCLE_FULL_LEVEL) as u8;
-        }
-        if let Some(n) = v.get("cycle_debounce_min").and_then(Value::as_u64) {
-            self.cycle_debounce_min = clamp_to(n, limits::CYCLE_DEBOUNCE_MIN);
-        }
-        if let Some(n) = v.get("cycle_dead_hours").and_then(Value::as_u64) {
-            self.cycle_dead_hours = clamp_to(n, limits::CYCLE_DEAD_HOURS);
-        }
+        self.apply_numbers(v);
         if let Some(s) = v.get("vid").and_then(Value::as_str) {
             if let Some(n) = parse_hex_u16(s) {
                 self.vid = n;
@@ -215,15 +223,6 @@ impl Config {
             if let Some(n) = parse_hex_u16(s) {
                 self.usage_page = n;
             }
-        }
-        if let Some(n) = v.get("read_timeout_ms").and_then(Value::as_u64) {
-            self.read_timeout_ms = clamp_to(n, limits::READ_TIMEOUT_MS);
-        }
-        if let Some(n) = v.get("read_deadline_ms").and_then(Value::as_u64) {
-            self.read_deadline_ms = clamp_to(n, limits::READ_DEADLINE_MS);
-        }
-        if let Some(n) = v.get("retries").and_then(Value::as_u64) {
-            self.retries = clamp_to(n, limits::RETRIES) as u32;
         }
         if let Some(s) = v.get("data_dir").and_then(Value::as_str) {
             self.data_dir = PathBuf::from(s);
@@ -360,50 +359,7 @@ impl Config {
             anyhow::bail!("请求体必须是 JSON 对象");
         };
 
-        for (key, label, range) in [
-            ("port", "端口", limits::PORT),
-            ("tick_s", "采样节拍（秒）", limits::TICK_S),
-            ("sleep_s", "休眠档位（秒）", limits::SLEEP_S),
-            (
-                "offline_after_fails",
-                "判离线失败次数",
-                limits::OFFLINE_FAILS,
-            ),
-            (
-                "history_interval_s",
-                "历史基线间隔（秒）",
-                limits::HISTORY_INTERVAL_S,
-            ),
-            ("data_max_mb", "数据上限（MB）", limits::DATA_MAX_MB),
-            (
-                "cycle_full_level",
-                "满充判定电量",
-                limits::CYCLE_FULL_LEVEL,
-            ),
-            (
-                "cycle_debounce_min",
-                "插拔防抖（分钟）",
-                limits::CYCLE_DEBOUNCE_MIN,
-            ),
-            (
-                "cycle_dead_hours",
-                "失联判定时长（小时）",
-                limits::CYCLE_DEAD_HOURS,
-            ),
-            (
-                "read_timeout_ms",
-                "单次读超时（毫秒）",
-                limits::READ_TIMEOUT_MS,
-            ),
-            (
-                "read_deadline_ms",
-                "单轮预算（毫秒）",
-                limits::READ_DEADLINE_MS,
-            ),
-            ("retries", "重试次数", limits::RETRIES),
-        ] {
-            num_range(obj.get(key), key, label, range)?;
-        }
+        Self::check_numbers(v)?;
 
         for key in ["bind", "vid", "usage_page", "data_dir"] {
             if let Some(x) = obj.get(key) {
@@ -503,29 +459,16 @@ impl Config {
 
     /// 设置页展示/回传用的 JSON（键名与 config.json 一致）。
     pub fn to_json(&self) -> Value {
-        serde_json::json!({
-            "bind": self.bind,
-            "port": self.port,
-            "tick_s": self.tick_s,
-            "sleep_s": self.sleep_s,
-            "offline_after_fails": self.offline_after_fails,
-            "history_interval_s": self.history_interval_s,
-            "data_max_mb": self.data_max_mb,
-            "cycle_full_level": self.cycle_full_level,
-            "cycle_debounce_min": self.cycle_debounce_min,
-            "cycle_dead_hours": self.cycle_dead_hours,
-            "vid": format!("{:04X}", self.vid),
-            "pids": self.pids.iter().map(|p| format!("{p:04X}")).collect::<Vec<_>>(),
-            "usage_page": format!("{:04X}", self.usage_page),
-            "read_timeout_ms": self.read_timeout_ms,
-            "read_deadline_ms": self.read_deadline_ms,
-            "retries": self.retries,
-            "data_dir": self.data_dir.display().to_string(),
-            // 必须回写：否则从设置页保存一次，手写的 log_file 就被静默删掉
-            "log_file": self.log_file.as_ref().map(|p| p.display().to_string()),
-            "tray": self.tray,
-            "tray_style": self.tray_style,
-        })
+        let mut out = self.numbers_json();
+        out["bind"] = Value::from(self.bind.clone());
+        out["vid"] = Value::from(format!("{:04X}", self.vid));
+        out["pids"] = Value::from(self.pids.iter().map(|p| format!("{p:04X}")).collect::<Vec<_>>());
+        out["usage_page"] = Value::from(format!("{:04X}", self.usage_page));
+        out["data_dir"] = Value::from(self.data_dir.display().to_string());
+        out["log_file"] = serde_json::json!(self.log_file.as_ref().map(|p| p.display().to_string()));
+        out["tray"] = Value::from(self.tray);
+        out["tray_style"] = serde_json::json!(self.tray_style);
+        out
     }
 
     /// 保存到 exe 同目录的 `config.json`（读取时也是优先这个位置）。
@@ -549,53 +492,7 @@ impl Config {
     /// 区间与 `check_raw` 共用 `limits`：两套范围曾经不一致（网页限 3600 秒、
     /// CLI 不限上限），同一条配置从命令行能进、从网页进不去（审查 P2-13）。
     pub fn validate(&self, current: &Config) -> Result<Option<String>> {
-        let check = |n: u64, label: &str, (lo, hi): (u64, u64)| -> Result<()> {
-            if n < lo || n > hi {
-                anyhow::bail!("{label}应在 {lo}–{hi} 之间（收到 {n}）");
-            }
-            Ok(())
-        };
-        check(self.port as u64, "端口", limits::PORT)?;
-        check(self.tick_s, "采样节拍（秒）", limits::TICK_S)?;
-        check(self.sleep_s, "休眠档位（秒）", limits::SLEEP_S)?;
-        check(
-            self.offline_after_fails as u64,
-            "判离线失败次数",
-            limits::OFFLINE_FAILS,
-        )?;
-        check(
-            self.history_interval_s,
-            "历史基线间隔（秒）",
-            limits::HISTORY_INTERVAL_S,
-        )?;
-        check(self.data_max_mb, "数据上限（MB）", limits::DATA_MAX_MB)?;
-        check(
-            self.cycle_full_level as u64,
-            "满电出发阈值",
-            limits::CYCLE_FULL_LEVEL,
-        )?;
-        check(
-            self.cycle_debounce_min,
-            "插拔防抖（分钟）",
-            limits::CYCLE_DEBOUNCE_MIN,
-        )?;
-        check(
-            self.cycle_dead_hours,
-            "失联判定时长（小时）",
-            limits::CYCLE_DEAD_HOURS,
-        )?;
-        check(
-            self.read_timeout_ms,
-            "单次读超时（毫秒）",
-            limits::READ_TIMEOUT_MS,
-        )?;
-        check(
-            self.read_deadline_ms,
-            "单轮预算（毫秒）",
-            limits::READ_DEADLINE_MS,
-        )?;
-        check(self.retries as u64, "重试次数", limits::RETRIES)?;
-
+        Self::check_numbers(&self.numbers_json())?;
         if self.pids.is_empty() {
             anyhow::bail!("至少需要一个 PID");
         }
@@ -759,9 +656,10 @@ hidread —— ATK 2.4G 鼠标电量桥接服务
   hidread once                读一次并打印
   hidread list                列出 HID 接口
   hidread probe               探测目标设备的原始帧
-  hidread sessions [--day D]  打印当日会话
-  hidread cycles [--limit N]  打印周期记录（放电 / 充电）
-  hidread daily [--days N]    打印每日使用表
+  hidread sessions [--day D]  当日会话 JSON
+  hidread cycles [--limit N]  充放电周期 JSON
+  hidread daily [--days N]    每日使用 JSON
+  hidread history [--days N]  历史采样 CSV
   hidread autostart [install|uninstall|status]
                               开机自启（写 HKCU Run，无需管理员）
 
@@ -779,6 +677,33 @@ hidread —— ATK 2.4G 鼠标电量桥接服务
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_settings_preserve_advanced_fields_and_reject_bad_numbers() {
+        let mut c = Config::default();
+        let advanced = serde_json::json!({
+            "bind":"::1", "vid":"1234", "pids":["ABCD"], "usage_page":"FF01",
+            "read_timeout_ms":125, "read_deadline_ms":500, "retries":5, "log_file":"custom.log"
+        });
+        c.apply_json(&advanced);
+        c.apply_json(&serde_json::json!({"tick_s":30}));
+        let saved = c.to_json();
+        for (key, value) in advanced.as_object().unwrap() {
+            assert_eq!(&saved[key], value);
+        }
+        assert_eq!(saved["tick_s"], 30);
+        Config::check_raw(&saved).unwrap();
+        let mut restored = Config::default();
+        restored.apply_json(&saved);
+        assert_eq!(restored.to_json(), saved);
+        for key in c.numbers_json().as_object().unwrap().keys() {
+            for bad in [serde_json::json!(-1), serde_json::json!("5"), Value::from(u64::MAX)] {
+                assert!(Config::check_raw(&serde_json::json!({(key): bad})).is_err());
+            }
+        }
+        c.apply_json(&serde_json::json!({"port":70000, "tick_s":1, "cycle_full_level":500}));
+        assert_eq!((c.port, c.tick_s, c.cycle_full_level), (8731, 5, 100));
+    }
 
     #[test]
     fn config_accepts_one_leading_utf8_bom() {

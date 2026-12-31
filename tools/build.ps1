@@ -25,8 +25,8 @@ New-Item -ItemType Directory -Path $stage -Force | Out-Null
 
 Copy-Item 'target/release/hidread.exe' $stage -Force
 Copy-Item 'config.example.json'        $stage -Force
-Copy-Item 'tools/migrate-records.ps1' $stage -Force
-Copy-Item 'tools/migrate-cycles.ps1'  $stage -Force
+Copy-Item 'tools/migrations/migrate-records.ps1' $stage -Force
+Copy-Item 'tools/migrations/migrate-cycles.ps1'  $stage -Force
 if (Test-Path 'plugins') { Copy-Item 'plugins' $stage -Recurse -Force }
 
 # 说明文件按当前版本号生成，避免手工维护两份

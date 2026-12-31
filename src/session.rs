@@ -30,6 +30,15 @@ pub struct Session {
     pub end_reason: String,
 }
 
+#[derive(Default, Clone)]
+pub struct DayStats {
+    pub online: i64,
+    longest: i64,
+    wakes: usize,
+    first_wake: Option<DateTime<Local>>,
+    last_sleep: Option<DateTime<Local>>,
+}
+
 impl Session {
     pub fn duration_s(&self, now: DateTime<Local>) -> i64 {
         (self.sleep_at.unwrap_or(now) - self.wake_at).num_seconds().max(0)
@@ -115,7 +124,7 @@ pub struct SessionStore {
     /// 从状态文件恢复、本次进程还没拿到应答的会话：(会话, 最后观测时刻)。
     ///
     /// 不直接当 `open` 用：服务停过一段时间后设备可能一直不回来，
-    /// 若当成持续在线，`daily`/`/session` 会把这段空档一直算进在线时长。
+    /// 若当成持续在线，`daily` 会把这段空档一直算进在线时长。
     resume: Option<(Session, DateTime<Local>)>,
     /// 已决定收尾、但还没写进 CSV 的行（按发生顺序排队）。
     ///
@@ -478,30 +487,43 @@ impl SessionStore {
         (from as u8, to as u8)
     }
 
-    /// 取 `[from, to)` 内所有会话区间（未合并、已裁剪、已排序）。
-    ///
-    /// `/week` 既要合并区间画图、又要原始区间统计，只读一次 CSV。
-    pub fn spans_between(
-        &self,
-        cfg: &Config,
-        from: i64,
-        to: i64,
-        now: DateTime<Local>,
-    ) -> Vec<(i64, i64)> {
-        let mut out: Vec<(i64, i64)> = self.all(cfg)
-            .into_iter()
-            .filter_map(|s| {
-                let (a, b) = s.clipped(from, to, now);
-                (b > a).then_some((a, b))
-            })
-            .collect();
-        out.sort();
-        out
+    /// 只读一次账本。事件归发生日，时长按各业务日边界拆分，合并绘图区间不参与统计。
+    pub fn day_stats(
+        &self, cfg: &Config, bounds: &[i64], now: DateTime<Local>, mut plot: Option<&mut Vec<(i64, i64)>>,
+    ) -> Vec<DayStats> {
+        let mut days = vec![DayStats::default(); bounds.len().saturating_sub(1)];
+        if days.is_empty() { return days; }
+        let index = |ts| bounds.partition_point(|&t| t <= ts).checked_sub(1);
+        for s in self.all(cfg) {
+            if s.wake_at <= now {
+                if let Some(day) = index(s.wake_at.timestamp()).and_then(|i| days.get_mut(i)) {
+                    day.wakes += 1;
+                    day.first_wake = Some(s.wake_at.min(day.first_wake.unwrap_or(s.wake_at)));
+                }
+            }
+            if let Some(t) = s.sleep_at.filter(|t| *t <= now) {
+                if let Some(day) = index(t.timestamp()).and_then(|i| days.get_mut(i)) {
+                    day.last_sleep = day.last_sleep.max(Some(t));
+                }
+            }
+            let (a, b) = s.clipped(bounds[0], bounds[days.len()], now);
+            if b <= a { continue; }
+            if let Some(spans) = &mut plot { spans.push((a, b)); }
+            let mut i = index(a).unwrap_or(0);
+            while i < days.len() && bounds[i] < b {
+                let seconds = b.min(bounds[i + 1]) - a.max(bounds[i]);
+                days[i].online += seconds;
+                days[i].longest = days[i].longest.max(seconds);
+                i += 1;
+            }
+        }
+        if let Some(spans) = plot { spans.sort_unstable(); }
+        days
     }
 
     /// 合并相邻区间（仅用于画图，统计时长必须用未合并的）。
     ///
-    /// 输入需已按起点排序——`spans_between` 保证这一点。
+    /// 输入需已按起点排序——`day_stats` 保证这一点。
     pub fn merge(spans: &[(i64, i64)], gap: i64) -> Vec<(i64, i64)> {
         let mut merged: Vec<(i64, i64)> = Vec::new();
         for &(a, b) in spans {
@@ -514,41 +536,6 @@ impl SessionStore {
             merged.push((a, b));
         }
         merged
-    }
-
-    /// 最近若干业务日的每小时在线分钟数。只在输出时取整，总时长保留秒。
-    pub fn usage(&self, cfg: &Config, days: i64, now: DateTime<Local>) -> Vec<Value> {
-        let days = days.clamp(1, 90);
-        let first = business_today(now) - ChronoDuration::days(days - 1);
-        let bounds = business_bounds(first, days);
-        let spans = self.spans_between(cfg, bounds[0], now.timestamp(), now);
-
-        let mut out = Vec::new();
-        for (i, window) in bounds.windows(2).enumerate() {
-            let day = first + ChronoDuration::days(i as i64);
-            let mut hours = [0i64; 24];
-            for &(s, e) in &spans {
-                let mut a = s.max(window[0]);
-                let b = e.min(window[1]);
-                // 按本地钟点归桶。夏令时回拨的重复小时共享一格，跳过的小时留空。
-                while a < b {
-                    let t = DateTime::from_timestamp(a, 0).unwrap().with_timezone(&Local);
-                    let h = ((t.hour() + 20) % 24) as usize;
-                    let next = (a + 3600 - i64::from(t.num_seconds_from_midnight() % 3600)).min(b);
-                    hours[h] += next - a;
-                    a = next;
-                }
-            }
-
-            let total_s = hours.iter().sum::<i64>();
-            out.push(json!({
-                "date": day.format("%Y-%m-%d").to_string(),
-                "hours": hours.map(|s| s / 60),
-                "total_s": total_s,
-            }));
-        }
-
-        out
     }
 
     /// 最近 `days` 天的每日聚合（含今天）。
@@ -569,39 +556,22 @@ impl SessionStore {
         let days = days.clamp(1, 400).min((today - start).num_days() + 1);
         let mut out = Vec::new();
 
-        // 只读一次 sessions.csv：之前是每天读一遍，90 天视图要读 90 次
-        let all = self.all(cfg);
         let bounds = business_bounds(start, days);
-        for (i, window) in bounds.windows(2).enumerate() {
+        let stats = self.day_stats(cfg, &bounds, now, None);
+        let mut cache = crate::history::DayCache::new();
+        for (i, DayStats { online, longest, wakes, first_wake, last_sleep }) in stats.into_iter().enumerate() {
             let day = start + ChronoDuration::days(i as i64);
             let date = day.format("%Y-%m-%d").to_string();
-            let (d0, d1) = (window[0], window[1]);
+            let (d0, d1) = (bounds[i], bounds[i + 1]);
             let win_end = d1.min(now.timestamp());
-
-            let (mut online, mut longest, mut wakes) = (0, 0, 0);
-            let mut first_wake = None;
-            let mut last_sleep = None;
-            for s in &all {
-                let (a, b) = s.clipped(d0, d1, now);
-                online += b - a;
-                longest = longest.max(b - a);
-                // 唤醒和休眠各按事件发生的业务日归属。
-                if s.wake_at <= now && (d0..d1).contains(&s.wake_at.timestamp()) {
-                    wakes += 1;
-                    first_wake = Some(s.wake_at.min(first_wake.unwrap_or(s.wake_at)));
-                }
-                if let Some(t) = s.sleep_at.filter(|t| *t <= now && (d0..d1).contains(&t.timestamp())) {
-                    last_sleep = last_sleep.max(Some(t));
-                }
-            }
 
             // 读入边界两侧的相邻点，电量按点归属，有线时长按区间裁剪。
             let cap = cfg.history_interval_s as i64 + cfg.tick_s.max(5) as i64;
             let local = |ts| DateTime::from_timestamp(ts, 0)
                 .map(|t| t.with_timezone(&Local))
                 .unwrap_or(now);
-            let points = crate::history::History::load_range(
-                cfg, local(d0 - cap), local(d1 + cap).min(now),
+            let points = crate::history::read_range(
+                cfg, local(d0 - cap), local(d1 + cap).min(now), Some(&mut cache),
             );
             let levels: Vec<u8> = points.iter()
                 .filter(|p| (d0..d1).contains(&p.at.timestamp()))
@@ -704,8 +674,8 @@ mod tests {
     }
 
     #[test]
-    fn usage_sums_seconds_before_converting_to_minutes() {
-        let c = cfg("usage-seconds");
+    fn daily_keeps_subminute_sessions() {
+        let c = cfg("daily-seconds");
         let day = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
         let start = at(day, 4, 0);
         for (id, a, b) in [(1, 0, 31), (2, 600, 631), (3, 3599, 3602)] {
@@ -716,10 +686,6 @@ mod tests {
         }
         let store = SessionStore::load_readonly(&c).unwrap();
         let now = at(day, 6, 0);
-        let usage = store.usage(&c, 1, now);
-        assert_eq!(usage[0]["hours"][0], 1);
-        assert_eq!(usage[0]["hours"][1], 0);
-        assert_eq!(usage[0]["total_s"], 65);
         assert_eq!(store.daily_until(&c, 1, now)[0]["online_s"], 65);
     }
 
@@ -732,10 +698,8 @@ mod tests {
         assert!(store.for_day(&c, day, at(day, 4, 0)).is_empty());
         let now = at(day, 4, 30);
         let daily = store.daily_until(&c, 2, now);
-        let usage = store.usage(&c, 2, now);
         for i in 0..2 {
             assert_eq!(daily[i]["online_s"], 1800);
-            assert_eq!(usage[i]["total_s"], 1800);
         }
         assert_eq!(daily[0]["sessions"], 1);
         assert_eq!(daily[1]["sessions"], 0);
@@ -1181,7 +1145,9 @@ mod tests {
         let snapshot = store.clone();
         store.close(&c, now, "no_reply").unwrap();
         assert_eq!(snapshot.all(&c).len(), 1);
-        assert_eq!(snapshot.spans_between(&c, 0, now.timestamp(), now).len(), 1);
+        let mut spans = Vec::new();
+        snapshot.day_stats(&c, &[0, now.timestamp()], now, Some(&mut spans));
+        assert_eq!(spans.len(), 1);
     }
 
     #[test]

@@ -160,22 +160,7 @@ impl History {
         from: DateTime<Local>,
         to: DateTime<Local>,
     ) -> Vec<Point> {
-        let mut out = Vec::new();
-        let mut day: NaiveDate = from.date_naive();
-        let last = to.date_naive();
-
-        while day <= last {
-            out.extend(read_day(cfg, day).into_iter().filter(|p| {
-                (from.timestamp()..=to.timestamp()).contains(&p.at.timestamp())
-            }));
-            day = match day.succ_opt() {
-                Some(d) => d,
-                None => break,
-            };
-        }
-
-        out.sort_by_key(|p| p.at);
-        out
+        read_range(cfg, from, to, None)
     }
 
     /// 清理按天文件：不再按天数，而是按数据目录总量（MB）。
@@ -257,6 +242,50 @@ fn verify_archive(src: &Path, archived: &Path) -> Result<()> {
         anyhow::ensure!(a[..n] == b[..n], "文件内容不同");
     }
     Ok(())
+}
+
+/// 每日统计在一次查询内复用重叠的自然日文件。单次曲线和 CSV 查询逐日读取。
+pub type DayCache = std::collections::BTreeMap<NaiveDate, Vec<Point>>;
+
+pub fn read_range(
+    cfg: &Config, from: DateTime<Local>, to: DateTime<Local>, mut cache: Option<&mut DayCache>,
+) -> Vec<Point> {
+    let mut out = Vec::new();
+    let first = from.date_naive();
+    let last = to.date_naive();
+    if let Some(days) = &mut cache {
+        days.retain(|date, _| *date >= first && *date <= last);
+    }
+    let range = from.timestamp()..=to.timestamp();
+    for day in first.iter_days().take_while(|d| *d <= last) {
+        if let Some(days) = &mut cache {
+            let points = days.entry(day).or_insert_with(|| read_day(cfg, day));
+            out.extend(points.iter().filter(|p| range.contains(&p.at.timestamp())).cloned());
+        } else {
+            out.extend(read_day(cfg, day).into_iter().filter(|p| range.contains(&p.at.timestamp())));
+        }
+    }
+    out.sort_by_key(|p| p.at);
+    out
+}
+
+pub fn history_csv(cfg: &Config, days: i64) -> impl Iterator<Item = String> {
+    let now = Local::now();
+    let from = now - chrono::Duration::days(days);
+    let points = History::load_range(cfg, from, now);
+
+    let header = String::from("ts,ts_unix,level,wired,link,read_ms\n");
+    std::iter::once(header).chain(points.into_iter().map(|p| {
+        format!(
+            "{},{},{},{},{},{}\n",
+            util::rfc3339(p.at),
+            util::unix(p.at),
+            p.level.map(|v| v.to_string()).unwrap_or_default(),
+            if p.wired { 1 } else { 0 },
+            if p.online { "online" } else { "offline" },
+            p.read_ms
+        )
+    }))
 }
 
 fn read_day(cfg: &Config, day: NaiveDate) -> Vec<Point> {
