@@ -86,7 +86,7 @@
 <details class="fold" id="fold">
   <summary>设置<span class="sub">采集 · 记录 · 周期 · 服务</span></summary>
 <form id="f">
-  <fieldset><legend>采集</legend><div class="grid">
+  <fieldset class="settings-group"><legend>采集</legend><div class="grid">
     <div class="field"><div class="field-name"><label for="cfg-tick_s">采样节拍（秒）</label>
       <button type="button" class="help" aria-label="采样节拍（秒）说明" aria-describedby="help-tick_s">?</button></div>
       <input type="number" id="cfg-tick_s" aria-describedby="help-tick_s" data-key="tick_s" min="5" max="3600">
@@ -110,7 +110,7 @@
       <span class="hint" hidden id="offline-hint" role="tooltip">与静默阈值同时满足才判离线；调大只会更慢</span></div>
   </div></fieldset>
 
-  <fieldset><legend>记录</legend><div class="grid">
+  <fieldset class="settings-group"><legend>记录</legend><div class="grid">
     <div class="field"><div class="field-name"><label for="cfg-history_interval_s">历史基线间隔（秒）</label>
       <button type="button" class="help" aria-label="历史基线间隔（秒）说明" aria-describedby="help-history_interval_s">?</button></div>
       <input type="number" id="cfg-history_interval_s" aria-describedby="help-history_interval_s" data-key="history_interval_s" min="10" max="86400">
@@ -119,11 +119,10 @@
       <button type="button" class="help" aria-label="数据上限（MB）说明" aria-describedby="help-data_max_mb">?</button></div>
       <input type="number" id="cfg-data_max_mb" aria-describedby="help-data_max_mb" data-key="data_max_mb" min="16" max="10240">
       <span class="hint" hidden id="help-data_max_mb" role="tooltip">超过上限时从最旧的曲线/事件文件开始清理，最近 7 天始终保留</span></div>
-  </div>
-  <div class="heat-sum"><span id="backup-status">正在检查备份…</span> <button type="button" class="help" aria-label="备份说明" aria-describedby="help-backup">?</button><span hidden id="help-backup" role="tooltip">数据目录下的 backups 文件夹保留最近 6 份周备份和近 12 个月的历史采样，不计入数据上限。</span></div>
-  </fieldset>
+    <div class="backup-note"><span id="backup-status">正在检查备份…</span> <button type="button" class="help" aria-label="备份说明" aria-describedby="help-backup">?</button><span hidden id="help-backup" role="tooltip">数据目录下的 backups 文件夹保留最近 6 份周备份和近 12 个月的历史采样，不计入数据上限。</span></div>
+  </div></fieldset>
 
-  <fieldset><legend>周期记录</legend><div class="grid">
+  <fieldset class="settings-group"><legend>周期记录</legend><div class="grid">
     <div class="field"><div class="field-name"><label for="cfg-cycle_full_level">满电出发阈值（%）</label>
       <button type="button" class="help" aria-label="满电出发阈值（%）说明" aria-describedby="help-cycle_full_level">?</button></div>
       <input type="number" id="cfg-cycle_full_level" aria-describedby="help-cycle_full_level" data-key="cycle_full_level" min="1" max="100">
@@ -138,15 +137,14 @@
       <span class="hint" hidden id="help-cycle_dead_hours" role="tooltip">超过阈值后放电标为观测不完整，恢复无线时电量回升至少 10 个百分点则另起周期。充电按最后观测收尾。</span></div>
   </div></fieldset>
 
-  <fieldset><legend>服务</legend><div class="grid">
+  <fieldset class="service"><legend>服务</legend><div class="grid">
     <label>监听地址<input type="text" data-key="bind" placeholder="127.0.0.1"></label>
     <label>端口<input type="number" data-key="port" min="1" max="65535"></label>
-    <div class="field"><div class="field-name"><label for="cfg-data_dir">数据目录</label>
+    <div class="field directory"><div class="field-name"><label for="cfg-data_dir">数据目录</label>
       <button type="button" class="help" aria-label="数据目录说明" aria-describedby="help-data_dir">?</button></div>
       <input type="text" id="cfg-data_dir" aria-describedby="help-data_dir" data-key="data_dir">
       <span class="hint" hidden id="help-data_dir" role="tooltip">相对路径基于程序所在目录</span>
       <span class="hint" id="dd-effective"></span></div>
-    <label class="check"><input type="checkbox" data-key="tray"> 显示托盘图标</label>
     <div class="field"><div class="field-name"><label for="cfg-tray_style">托盘图标样式</label>
       <button type="button" class="help" aria-label="托盘图标样式说明" aria-describedby="help-tray_style">?</button></div>
       <select id="cfg-tray_style" aria-describedby="help-tray_style" data-key="tray_style">
@@ -155,6 +153,9 @@
       </select>
       <span class="hint" hidden id="help-tray_style" role="tooltip">离线时显示带斜线的电池</span>
     </div>
+  </div>
+  <div class="service-options">
+    <label class="check"><input type="checkbox" data-key="tray"> 显示托盘图标</label>
     <label class="check"><input type="checkbox" data-key="autostart"> 开机自启（登录时静默启动）</label>
   </div></fieldset>
 
