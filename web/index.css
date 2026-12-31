@@ -74,7 +74,8 @@ footer a{color:var(--accent);text-decoration:none;margin-right:10px}
 .legend-heat i{width:9px;height:9px;border-radius:2px;display:inline-block;margin:0 3px 0 8px}
 .heat-sum{font-size:12px;color:var(--sub);margin-top:10px;border-top:1px solid var(--line);padding-top:8px}
 #modal{position:fixed;inset:0;background:rgba(17,24,39,.45);display:none;align-items:center;justify-content:center;z-index:50;padding:20px}
-#modal.show{display:flex}
+#modal.show,#modal.closing{display:flex}
+#modal.closing .modal-box{pointer-events:none}
 .modal-box{background:var(--card);border-radius:14px;padding:16px 20px 20px;width:min(94vw,1400px);max-height:88vh;overflow:auto;box-shadow:0 24px 60px rgba(0,0,0,.28)}
 .modal-box h3{margin:0 0 14px;font-size:14px;font-weight:600;display:flex;justify-content:space-between;align-items:center;gap:12px}
 .modal-box h3 button{all:unset;cursor:pointer;color:var(--sub);font-size:20px;line-height:1;padding:0 6px}
@@ -238,13 +239,17 @@ button.help:hover,button.help:focus-visible{background:var(--meter);color:var(--
 [data-theme=dark] #modal{background:#030914a8}
 #save:enabled:hover{filter:brightness(1.1)}
 @keyframes reveal{from{opacity:0;transform:translateY(5px)}}
-@keyframes shade-in{from{background-color:transparent}}
-@keyframes dialog-in{from{opacity:.15;transform:translateY(32px) scale(.94)}}
 @keyframes plot-in{from{opacity:.55;transform:translateY(18px)}}
 @keyframes day-in{from{opacity:.42;transform:translateY(6px) scale(.55)}}
 @media(prefers-reduced-motion:no-preference){
-  #modal.show{animation:shade-in .28s ease-out}
-  #modal.show .modal-box{animation:dialog-in .4s cubic-bezier(.2,.8,.25,1)}
+  #modal.show{transition:background-color .28s ease-out}
+  #modal.show .modal-box{transition:opacity .4s ease-out,transform .4s cubic-bezier(.2,.8,.25,1)}
+  @starting-style{
+    #modal.show{background-color:transparent}
+    #modal.show .modal-box{opacity:.15;transform:translateY(32px) scale(.94)}
+  }
+  #modal.closing{background-color:transparent;transition:background-color .2s ease-in}
+  #modal.closing .modal-box{opacity:0;transform:translateY(18px) scale(.96);transition:opacity .2s ease-in,transform .2s ease-in}
   #period-plot>*{animation:plot-in .36s cubic-bezier(.2,.75,.3,1)}
   #year-grid button{animation:day-in .32s cubic-bezier(.2,.75,.3,1) var(--delay) backwards}
   #cycle-list:not([hidden]),#cycle-detail:not([hidden]),[role=tooltip]:not([hidden]){animation:reveal .16s ease-out}

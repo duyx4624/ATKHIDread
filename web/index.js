@@ -765,14 +765,25 @@ async function loadPanels(){
     }
   }catch(e){}
 }
+const modal=$('modal');
+let modalVersion=0;
 function openModal(title,build){
+  modalVersion++;
   $('modal-title').textContent=title;
   const body=$('modal-body');body.innerHTML='';
-  $('modal').classList.add('show');
+  modal.classList.remove('closing');
+  modal.classList.add('show');
+  modal.firstElementChild.inert=false;
   build(body);
 }
-function closeModal(){
-  $('modal').classList.remove('show');
+async function closeModal(){
+  if(!modal.classList.replace('show','closing'))return;
+  const version=modalVersion,box=modal.firstElementChild;
+  box.inert=true;
+  const transitions=[...modal.getAnimations(),...box.getAnimations()];
+  if(transitions.length)await Promise.allSettled(transitions.map(t=>t.finished));
+  if(version!==modalVersion)return;
+  modal.classList.remove('closing');
   stopExplorer();
   if(weekAbort){weekAbort.abort();weekAbort=null;}
   $('modal-body').replaceChildren();
