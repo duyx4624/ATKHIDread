@@ -16,6 +16,27 @@
   <div class="card"><div class="k" id="cycle-k">放电周期</div><div class="v" id="cycle" style="font-size:20px">--</div><div class="s" id="cyc">--</div></div>
 </section>
 
+<details class="fold" id="diagnosis" hidden>
+  <summary>设备诊断</summary>
+  <div class="diagnosis-body">
+    <strong id="diagnosis-title"></strong>
+    <p id="diagnosis-help"></p>
+    <details id="hid-options">
+      <summary>HID 匹配参数</summary>
+      <p>只有设备使用兼容的电量协议时，修改匹配参数才可能生效。请输入十六进制值，多个 PID 用逗号分隔。</p>
+      <form id="hid-form">
+        <fieldset id="hid-fields" disabled>
+          <label>VID<input type="text" id="hid-vid" aria-describedby="error-vid" spellcheck="false"><span class="msg err" id="error-vid" role="alert"></span></label>
+          <label>PID 列表<input type="text" id="hid-pids" aria-describedby="error-pids" spellcheck="false"><span class="msg err" id="error-pids" role="alert"></span></label>
+          <label>UsagePage<input type="text" id="hid-usage_page" aria-describedby="error-usage_page" spellcheck="false"><span class="msg err" id="error-usage_page" role="alert"></span></label>
+        </fieldset>
+        <button type="submit" id="hid-save" disabled>保存并重启</button>
+        <span class="msg" id="hid-msg" role="status">正在读取配置…</span>
+      </form>
+    </details>
+  </div>
+</details>
+
 <section class="panels">
   <div class="panel week" data-zoom="week">
     <div class="ph"><span>使用时段 · 本周</span><a class="more" href="#" data-zoom="week">浏览历史</a></div>

@@ -11,6 +11,11 @@ async function loadConfig(){
   const auto=document.querySelector('[data-key="autostart"]');
   auto.disabled=auto.indeterminate=true;
   const c=await (await fetch('/api/config',{cache:'no-store'})).json();
+  if(Array.isArray(c.pids)){
+    for(const key of hidKeys)$('hid-'+key).value=key==='pids'?c.pids.join(', '):c[key];
+    $('hid-fields').disabled=$('hid-save').disabled=false;
+    $('hid-msg').textContent='';
+  }
   for(const el of fields){
     const k=el.dataset.key;
     if(k==='autostart'){
@@ -121,6 +126,7 @@ async function loadStatus(){
     const r=await fetch('/battery',{cache:'no-store',signal:AbortSignal.timeout?.(5000)});
     const b=await r.json();
     batteryStatus=b;
+    renderDiagnosis(b.diagnosis);
     renderEstimate();
     const lv=b.battery&&b.battery.level;
     $('level').textContent=lv==null?'--':lv;
@@ -128,6 +134,7 @@ async function loadStatus(){
     $('bar').style.background=lv==null?'var(--line)':(lv<30?'var(--bad)':lv<60?'var(--orange)':'var(--accent)');
     const st=b.battery&&b.battery.status;
     $('bstate').textContent=st==='wired'?'有线（读数虚高）':st==='discharging'?'无线放电':'未知';
+    if(b.diagnosis&&lv!=null)$('bstate').textContent='上次读数，本次读取失败';
     $('mode').textContent=b.device&&b.device.mode==='wired'?'有线':b.device&&b.device.mode==='wireless'?'2.4G 无线':'--';
     $('dev').textContent=b.device&&b.device.pid?('PID '+b.device.pid):'--';
     const up=b.link&&b.link.session_uptime_text;
@@ -199,28 +206,70 @@ $('f').addEventListener('submit',async e=>{
     }
     else body[k]=el.value.trim();
   }
-  $('save').disabled=true; $('msg').textContent='保存中…'; $('msg').className='msg';
+  return saveConfig(body,'');
+});
+
+const hidKeys=['vid','pids','usage_page'];
+function renderDiagnosis(reason){
+  const panel=$('diagnosis');
+  const info={
+    no_match:['未找到匹配的 HID 接口','请检查接收器或 USB 数据线是否插好，再展开下方参数核对设备。'],
+    no_valid_reply:['设备未返回有效电量','请先移动鼠标唤醒设备，等待下一次采样。若仍无读数，请检查接收器或 USB 数据线。'],
+    open_failed:['无法打开匹配的 HID 接口','已找到接口，请检查设备是否被其他程序占用，或重新连接设备。'],
+    enumeration_failed:['无法枚举 HID 接口','请检查系统设备状态，重新连接设备后再试。'],
+    read_failed:['HID 接口读写失败','请检查设备连接，等待下一次采样重新连接。']
+  }[reason];
+  panel.hidden=!info;
+  if(!info){
+    panel.open=$('hid-options').open=false;
+    return;
+  }
+  $('diagnosis-title').textContent=info[0];
+  $('diagnosis-help').textContent=info[1];
+}
+
+$('hid-form')?.addEventListener('submit',e=>{
+  e.preventDefault();
+  const body={};
+  let first;
+  $('hid-msg').textContent='';
+  for(const key of hidKeys){
+    const input=$('hid-'+key), raw=input.value.trim();
+    const values=key==='pids'?raw.split(/[,，]/).map(v=>v.trim()):[raw];
+    const valid=values.every(v=>/^(?:0x)?[0-9a-f]{1,4}$/i.test(v));
+    $('error-'+key).textContent=valid?'':key==='pids'?'请用逗号分隔，每个 PID 填 1 至 4 位十六进制数':'请填 1 至 4 位十六进制数';
+    input.setAttribute('aria-invalid',String(!valid));
+    if(!valid)first??=input;
+    body[key]=key==='pids'?values:raw;
+  }
+  if(first){first.focus();return;}
+  return saveConfig(body,'hid-');
+});
+
+async function saveConfig(body,prefix){
+  const save=$(prefix+'save'), msg=$(prefix+'msg');
+  save.disabled=true; msg.textContent='保存中…'; msg.className='msg';
   try{
     const j=await timedJson('/api/config',{
       method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)
     },12000);
-    if(!j.ok){ $('msg').textContent=j.error||'保存失败'; $('msg').className='msg err'; return; }
+    if(!j.ok){ msg.textContent=j.error||'保存失败'; msg.className='msg err'; return; }
     if(!j.restarting){
       // 只改了开机自启：写注册表即生效，不重启
       toast(j.changed?'已保存':'没有需要保存的改动');
-      $('msg').textContent=j.autostart_error||'已生效';
-      $('msg').className=j.autostart_error?'msg err':'msg';
+      msg.textContent=j.autostart_error||'已生效';
+      msg.className=j.autostart_error?'msg err':'msg';
       return;
     }
     if(j.next_url){
       // 端口/监听地址变了：旧地址马上没人听，跨源轮询也过不去，
       // 只能明确告诉用户去哪个新地址（审查 P2-08）
       toast('已保存，等待确认重启');
-      $('msg').innerHTML='设置已保存，请稍后打开 <a href="'+j.next_url+'" target="_blank" rel="noreferrer">'+j.next_url+'</a> 确认服务已启动';
+      msg.innerHTML='设置已保存，请稍后打开 <a href="'+j.next_url+'" target="_blank" rel="noreferrer">'+j.next_url+'</a> 确认服务已启动';
       return;
     }
     toast('已保存，正在重启…');
-    $('msg').textContent='设置已保存，等待服务重启…';
+    msg.textContent='设置已保存，等待服务重启…';
     const deadline=performance.now()+15000;
     while(performance.now()+600<deadline){
       await new Promise(r=>setTimeout(r,600));
@@ -233,20 +282,20 @@ $('f').addEventListener('submit',async e=>{
           &&jh.started_unix!==j.started_unix;
         if(jh.ok&&fresh){
           toast('已重启，设置生效');
-          $('msg').textContent=j.autostart_error?'其他设置已生效。'+j.autostart_error:'已生效';
+          msg.textContent=j.autostart_error?'其他设置已生效。'+j.autostart_error:'已生效';
           forcePanels=true;
           refreshDashboard(); return;
         }
       }catch(_){}
     }
     toast('服务未在预期时间内恢复，请检查 data/hidread.log',true);
-    $('msg').textContent='设置已保存，尚未确认服务重启，请刷新页面确认';
+    msg.textContent='设置已保存，尚未确认服务重启，请刷新页面确认';
   }catch(err){
     const timeout=err&&err.name==='AbortError';
-    $('msg').textContent=timeout?'请求超时：设置可能已保存，请刷新页面确认':'请求失败：'+err;
-    $('msg').className='msg err';
-  }finally{ $('save').disabled=false; }
-});
+    msg.textContent=timeout?'请求超时：设置可能已保存，请刷新页面确认':'请求失败：'+err;
+    msg.className='msg err';
+  }finally{ save.disabled=false; }
+}
 // ---------- 缩略图 / 放大 ----------
 let lastWeek=null, weekAbort=null;
 const WK=['一','二','三','四','五','六','日'];
@@ -837,7 +886,7 @@ const _zoomRaw=_q.get('zoom');
 const _zoom=_zoomRaw==='usage'?'week':_zoomRaw;   // 兼容旧链接
 const _zoomR=_q.get('range');
 if(_zoom)setTimeout(()=>zoom(_zoom,_zoomR),400);
-loadConfig().catch(e=>toast('读取配置失败：'+e,true));
+loadConfig().catch(e=>{ $('hid-msg').textContent='读取配置失败，请刷新重试'; toast('读取配置失败：'+e,true); });
 document.addEventListener('visibilitychange',()=>{
   forcePanels=true;
   refreshDashboard();

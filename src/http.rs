@@ -359,7 +359,11 @@ fn save_config(app: &App, body: &str) -> Body {
     let changed = next.to_json() != app.settings.to_json();
     let current = autostart::status();
     let requested = v.get("autostart").and_then(Value::as_bool);
-    let update = match autostart_update(&current, requested, changed) {
+    // 诊断面板只调整设备匹配，不迁移已有自启命令。
+    let hid_only = v.as_object().is_some_and(|obj| {
+        obj.keys().all(|k| matches!(k.as_str(), "vid" | "pids" | "usage_page"))
+    });
+    let update = match autostart_update(&current, requested, changed && !hid_only) {
         Ok(update) => update,
         Err(e) => return json_resp(500, &json!({"ok": false, "error": format!("{e:#}")})),
     };
@@ -393,7 +397,7 @@ fn save_config(app: &App, body: &str) -> Body {
     };
     // 副作用开始前先竖牌子：并发的第二个保存会拿到 503，而不是各排一次重启
     crate::SHUTTING_DOWN.store(true, Ordering::SeqCst);
-    let path = match next.save() {
+    let path = match next.save(&v) {
         Ok(p) => p,
         Err(e) => {
             crate::SHUTTING_DOWN.store(false, Ordering::SeqCst);

@@ -475,10 +475,23 @@ impl Config {
     ///
     /// 先写 `.tmp` 再替换：直接 `fs::write` 覆盖时，写到一半崩溃/断电会留下
     /// 半个 JSON，下次启动整份配置都不生效（审查 P2-08）。
-    pub fn save(&self) -> Result<std::path::PathBuf> {
+    pub fn save(&self, patch: &Value) -> Result<std::path::PathBuf> {
         let path = config_path().context("无法定位 exe 所在目录")?;
         let tmp = path.with_extension("json.tmp");
-        let body = serde_json::to_vec_pretty(&self.to_json())?;
+        // 只覆盖提交的已知字段，保留手工维护的参数和扩展字段。
+        let normalized = self.to_json();
+        let mut saved = match std::fs::read_to_string(&path) {
+            Ok(text) => parse_config_file(&text).context("原配置解析失败，未覆盖文件")?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => normalized.clone(),
+            Err(e) => return Err(e.into()),
+        };
+        let obj = saved.as_object_mut().context("原配置必须是 JSON 对象")?;
+        for (key, value) in normalized.as_object().unwrap() {
+            if patch.get(key).is_some() {
+                obj.insert(key.clone(), value.clone());
+            }
+        }
+        let body = serde_json::to_vec_pretty(&saved)?;
         std::fs::write(&tmp, body).with_context(|| format!("写入 {} 失败", tmp.display()))?;
         if let Err(e) = std::fs::rename(&tmp, &path) {
             let _ = std::fs::remove_file(&tmp);

@@ -194,3 +194,45 @@ test('隐藏时停止轮询，前台按采样、离线状态和业务日刷新�
   await page.refreshDashboard();
   assert.equal(loads,8);
 });
+
+test('设备诊断按采样结果显隐，校验各字段并仅提交匹配参数', async () => {
+  const ui = {};
+  const get = id => ui[id] ??= {
+    addEventListener(k, fn) { this[k] = fn; }, setAttribute() {}, focus() {}
+  };
+  const page = vm.createContext({
+    document: {getElementById: get, querySelectorAll: () => [], addEventListener() {}}
+  });
+  vm.runInContext(index, page);
+  const panel = get('diagnosis');
+  for (const reason of [undefined, null]) {
+    page.renderDiagnosis(reason);
+    assert.equal(panel.hidden, true);
+  }
+  for (const [reason, title, hint] of [
+    ['no_match', '未找到匹配的 HID 接口', /接收器或 USB 数据线/],
+    ['open_failed', '无法打开匹配的 HID 接口', /占用/],
+    ['no_valid_reply', '设备未返回有效电量', /移动鼠标唤醒/]
+  ]) {
+    page.renderDiagnosis(reason);
+    assert.equal(panel.hidden, false);
+    assert.equal(get('diagnosis-title').textContent, title);
+    assert.match(get('diagnosis-help').textContent, hint);
+  }
+  let sent;
+  page.saveConfig = body => { sent = JSON.parse(JSON.stringify(body)); };
+  const submit = () => get('hid-form').submit({preventDefault() {}});
+  get('hid-vid').value = 'GG';
+  get('hid-pids').value = '1111,,2222';
+  get('hid-usage_page').value = '10000';
+  submit();
+  assert.equal(sent, undefined);
+  for (const key of ['vid', 'pids', 'usage_page']) assert.ok(get('error-'+key).textContent);
+  get('hid-vid').value = '0x373B';
+  get('hid-pids').value = '11D9， 11E7';
+  get('hid-usage_page').value = 'FF02';
+  submit();
+  assert.deepEqual(sent, {vid:'0x373B', pids:['11D9','11E7'], usage_page:'FF02'});
+  page.renderDiagnosis(null);
+  assert.equal(panel.hidden, true);
+});

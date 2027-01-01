@@ -30,6 +30,7 @@ pub struct Snapshot {
     pub updated_at: Option<DateTime<Local>>,
     pub error: Option<String>,
     pub present: bool,
+    diagnosis: Option<Diagnosis>,
 }
 
 #[derive(Clone)]
@@ -55,6 +56,16 @@ struct Opened {
     dev: hid::Device,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Diagnosis {
+    NoMatch,
+    EnumerationFailed,
+    OpenFailed,
+    NoValidReply,
+    ReadFailed,
+}
+
 enum TickResult {
     /// 有回复（校验是否通过由 `atk::parse` 再判）。
     Reply {
@@ -66,7 +77,7 @@ enum TickResult {
     NoReply,
     /// I/O 失败：句柄可能已失效（拔线/换模式），下次重新枚举。
     ReadError(String),
-    NoDevice(String),
+    Unavailable(Diagnosis, String),
 }
 
 
@@ -143,6 +154,7 @@ impl App {
                 updated_at: None,
                 error: None,
                 present: false,
+                diagnosis: None,
             },
             link: Link {
                 online: false,
@@ -221,7 +233,10 @@ impl App {
         // 2. 读设备（不持 inner 锁，最长约 2.4s）
         let result = self.read_once();
 
-        // 3. 应用结果
+        self.apply_result(g, now, result);
+    }
+
+    fn apply_result(&self, g: &mut Inner, now: DateTime<Local>, result: TickResult) {
         let was_online = g.link.online;
 
         match result {
@@ -229,6 +244,8 @@ impl App {
                 let info = match atk::parse(&raw) {
                     Some(v) => v,
                     None => {
+                        g.snapshot.present = true;
+                        g.snapshot.diagnosis = Some(Diagnosis::NoValidReply);
                         let msg = format!("无效电量帧：{}", atk::hex(&raw));
                         if g.snapshot.error.as_ref() != Some(&msg) {
                             eprintln!("{msg}");
@@ -239,6 +256,7 @@ impl App {
                     }
                 };
 
+                g.snapshot.diagnosis = None;
                 g.snapshot.level = Some(info.level);
                 g.snapshot.wired = info.wired;
                 g.snapshot.pid = iface.pid;
@@ -291,6 +309,7 @@ impl App {
                 }
             }
             TickResult::NoReply => {
+                g.snapshot.diagnosis = Some(Diagnosis::NoValidReply);
                 // 设备还在，只是没应答：保留句柄，避免每个休眠节拍都重新枚举 HID 接口
                 g.snapshot.present = true;
                 g.snapshot.error = Some(
@@ -298,12 +317,14 @@ impl App {
                 );
                 self.mark_failure(g, now);
             }
-            TickResult::NoDevice(msg) => {
-                g.snapshot.present = false;
+            TickResult::Unavailable(reason, msg) => {
+                g.snapshot.diagnosis = Some(reason);
+                g.snapshot.present = reason == Diagnosis::OpenFailed;
                 g.snapshot.error = Some(msg.clone());
                 self.mark_failure(g, now);
             }
             TickResult::ReadError(msg) => {
+                g.snapshot.diagnosis = Some(Diagnosis::ReadFailed);
                 g.snapshot.present = true;
                 g.snapshot.error = Some(msg.clone());
                 self.mark_failure(g, now);
@@ -429,7 +450,7 @@ impl App {
         if slot.is_none() {
             match open_target(&self.cfg) {
                 Ok(opened) => *slot = Some(opened),
-                Err(e) => return TickResult::NoDevice(format!("{e:#}")),
+                Err((reason, e)) => return TickResult::Unavailable(reason, format!("{e:#}")),
             }
         }
 
@@ -519,6 +540,7 @@ impl App {
             "stale": stale,
             "age_s": (age_s * 10.0).round() / 10.0,
             "present": s.present,
+            "diagnosis": s.diagnosis,
             "device": {
                 "name": s.product,
                 "vid": format!("{:04X}", self.cfg.vid),
@@ -772,7 +794,11 @@ impl App {
 /// 服务与 `hidread once` 共用这一处：候选筛选（VID / PID / UsagePage / 输出报告
 /// 长度）与"有线模式优先"的策略只该有一份实现，否则两条路径迟早选出不同接口。
 pub fn open_device(cfg: &Config) -> Result<(hid::HidIface, hid::Device)> {
-    let ifaces = hid::enumerate()?;
+    open_target(cfg).map(|o| (o.iface, o.dev)).map_err(|(_, e)| e)
+}
+
+fn open_target(cfg: &Config) -> Result<Opened, (Diagnosis, anyhow::Error)> {
+    let ifaces = hid::enumerate().map_err(|e| (Diagnosis::EnumerationFailed, e))?;
     let mut cands: Vec<hid::HidIface> = ifaces
         .into_iter()
         .filter(|i| {
@@ -784,28 +810,58 @@ pub fn open_device(cfg: &Config) -> Result<(hid::HidIface, hid::Device)> {
         .collect();
 
     if cands.is_empty() {
-        return Err(anyhow!(
+        return Err((Diagnosis::NoMatch, anyhow!(
             "没有找到电量接口（VID={:04X}, UsagePage=0x{:04X}），dongle/线缆插好了吗？",
             cfg.vid,
             cfg.usage_page
-        ));
+        )));
     }
 
     // 插着线时优先有线接口：无线接口可能仍在，但不会给出有效帧
     cands.sort_by_key(|i| if i.pid == WIRED_PID { 0 } else { 1 });
     let iface = cands.remove(0);
-    let dev = hid::Device::open(&iface)?;
-    Ok((iface, dev))
-}
-
-fn open_target(cfg: &Config) -> Result<Opened> {
-    let (iface, dev) = open_device(cfg)?;
+    let dev = hid::Device::open(&iface).map_err(|e| (Diagnosis::OpenFailed, e))?;
     Ok(Opened { iface, dev })
 }
 
 #[cfg(test)]
 mod tests {
     use super::jitter;
+
+    #[test]
+    fn diagnosis_tracks_latest_sample_even_with_cached_level() {
+        use super::*;
+        let mut cfg = Config::default();
+        cfg.data_dir = std::env::temp_dir().join(format!("hidread-diag-{}", std::process::id()));
+        std::fs::create_dir_all(&cfg.data_dir).unwrap();
+        let app = App::new(cfg.clone()).unwrap();
+        let sample = |result| {
+            app.apply_result(&mut app.inner.lock().unwrap(), Local::now(), result);
+            app.battery_json().1
+        };
+        let reply = |raw| TickResult::Reply {
+            iface: hid::HidIface {
+                path: String::new(), product: String::new(), vid: cfg.vid, pid: cfg.pids[0],
+                usage_page: cfg.usage_page, usage: 0, input_len: 17, output_len: 17, feature_len: 0,
+            },
+            raw, ms: 1,
+        };
+        let valid = || reply(vec![8,4,0,0,0,2,15,0,14,138,0,0,0,0,0,0,160]);
+        assert_eq!(app.battery_json().1["diagnosis"], Value::Null);
+        for (reason, code) in [(Diagnosis::NoMatch, "no_match"), (Diagnosis::OpenFailed, "open_failed"),
+                               (Diagnosis::EnumerationFailed, "enumeration_failed")] {
+            assert_eq!(sample(TickResult::Unavailable(reason, String::new()))["diagnosis"], code);
+        }
+        assert_eq!(sample(valid())["diagnosis"], Value::Null);
+        let timeout = sample(TickResult::NoReply);
+        assert_eq!(timeout["battery"]["level"], 15);
+        assert_eq!(timeout["diagnosis"], "no_valid_reply");
+        assert_eq!(sample(reply(vec![0; 17]))["diagnosis"], "no_valid_reply");
+        assert_eq!(sample(TickResult::ReadError(String::new()))["diagnosis"], "read_failed");
+        assert_eq!(sample(valid())["diagnosis"], Value::Null);
+        drop(app);
+        std::fs::remove_dir_all(cfg.data_dir).unwrap();
+    }
 
     #[test]
     fn damaged_cycle_state_blocks_session_repair_until_retry() {
