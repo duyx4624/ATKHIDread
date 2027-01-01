@@ -315,7 +315,27 @@ button.help:hover,button.help:focus-visible{background:var(--meter);color:var(--
 
 .diagnosis-body{padding:4px 16px 16px;font-size:14px}
 .diagnosis-body p{color:var(--sub);line-height:1.6;margin:6px 0 12px}
-#hid-options summary{cursor:pointer;color:var(--accent)}
+#hid-options summary,#protocol-options summary{cursor:pointer;color:var(--accent)}
 #hid-fields{display:grid;grid-template-columns:1fr 2fr 1fr;gap:12px;border:0;padding:0;margin:0 0 12px;min-width:0}
 #hid-fields label{display:grid;align-content:start;gap:4px;min-width:0}
 @media(max-width:600px){#hid-fields{grid-template-columns:1fr}}
+
+#protocol-options{margin-top:14px;overflow-wrap:anywhere}
+#diagnosis{margin-top:14px}
+#diagnosis-footer{font:inherit;color:var(--accent);background:none;border:none;padding:0}
+#diagnosis-footer:hover{text-decoration:underline}
+#diagnosis-dialog{width:min(680px,94vw);max-height:88vh;padding:0;color:var(--text);background:var(--card);border:1px solid var(--line);border-radius:14px}
+#diagnosis-dialog::backdrop{background:rgba(0,0,0,.5)}
+.diagnosis-heading{position:sticky;top:0;z-index:1;display:flex;align-items:center;justify-content:space-between;background:var(--card);padding:12px 16px}
+.diagnosis-heading h2{margin:0;font-size:17px}
+#diagnosis-close{background:transparent;color:var(--sub);font-size:22px;padding:0 8px;border:0}
+#protocol-fields{min-width:0;border:0;margin:0;padding:6px 0}
+#protocol-fields label{display:block;margin:10px 0}
+#protocol-file{display:block;width:100%;margin-top:6px;font:inherit;color:var(--sub);text-overflow:ellipsis}
+#protocol-file::file-selector-button{font:inherit;margin-right:10px;padding:6px 14px;border:1px solid var(--accent);border-radius:9px;background:var(--card);color:var(--accent);cursor:pointer}
+#protocol-file:enabled::file-selector-button:hover{background:var(--accent);color:var(--contrast)}
+#protocol-file:disabled::file-selector-button{opacity:.55;cursor:default}
+#protocol-json,#protocol-example{display:block;width:100%;padding:10px;margin:6px 0;background:var(--bg);border:1px solid var(--line);border-radius:8px;color:var(--text);font:13px/1.55 Consolas,monospace;overflow:auto;resize:vertical}
+.protocol-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}
+#protocol-validate,#protocol-trial,#protocol-fill{background:var(--card);color:var(--accent)}
+#protocol-msg{margin-top:6px}

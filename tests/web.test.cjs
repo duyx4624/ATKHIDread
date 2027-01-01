@@ -236,3 +236,78 @@ test('设备诊断按采样结果显隐，校验各字段并仅提交匹配参�
   page.renderDiagnosis(null);
   assert.equal(panel.hidden, true);
 });
+
+test('页脚和异常入口共用诊断弹窗，导入、校验、试读与启用分离', async () => {
+  const html = script('index.html');
+  assert.match(html, /原始帧<\/a>\s*<button[^>]*id="diagnosis-footer"/);
+  assert.match(html, /<details id="protocol-options">/);
+  const ui = {};
+  const get = id => ui[id] ??= {
+    addEventListener(k, fn) { this[k] = fn; },
+    showModal() { this.open = true; }, close() { this.open = false; }
+  };
+  const page = vm.createContext({
+    document: {getElementById: get, querySelectorAll: () => [], addEventListener() {}}, Blob
+  });
+  vm.runInContext(index, page);
+  page.renderDiagnosis(null, 75);
+  assert.equal(get('diagnosis').hidden, true);
+  get('diagnosis-footer').click();
+  assert.equal(get('diagnosis-dialog').open, true);
+  get('diagnosis-close').click();
+  page.renderDiagnosis('no_match');
+  get('diagnosis').click();
+  assert.equal(get('diagnosis-dialog').open, true);
+  const example = script('../protocol.example.json');
+  const calls = [];
+  let reply = {ok:true};
+  page.timedJson = async (path, options) => {
+    calls.push(path);
+    assert.deepEqual(JSON.parse(options.body), JSON.parse(example));
+    return reply;
+  };
+  let saved;
+  page.saveConfig = body => { saved = JSON.parse(JSON.stringify(body)); };
+  page.setupProtocol({protocol:'atk', protocol_example:example, hid_target:'373B', instance:101});
+  const el = key => get('protocol-'+key);
+  el('mode').value = 'custom';
+  el('mode').onchange();
+  el('file').files = [new Blob([example])];
+  await el('file').onchange();
+  assert.equal(el('json').value, example);
+  assert.deepEqual(calls, []);
+  await el('validate').onclick();
+  assert.deepEqual(calls, ['/api/protocol/validate']);
+  assert.equal(el('save').disabled, true);
+  reply = {ok:false,error:'没有收到应答'};
+  await el('trial').onclick();
+  assert.match(el('msg').textContent, /没有收到应答/);
+  assert.equal(saved, undefined);
+  assert.equal(el('save').disabled, true);
+  reply = {ok:true,level:0,wired:false};
+  await el('trial').onclick();
+  assert.equal(calls.at(-1), '/api/protocol/trial?instance=101');
+  assert.match(el('msg').textContent, /0%/);
+  assert.equal(el('save').disabled, false);
+  await el('save').onclick();
+  assert.deepEqual(saved, {protocol:JSON.parse(example)});
+  const post = page.timedJson;
+  page.timedJson = async () => ({protocol:'atk',instance:102,hid_target:'FF02'});
+  await vm.runInContext('refreshProtocol(false)', page);
+  assert.equal(el('json').value, example);
+  assert.equal(el('save').disabled, true);
+  assert.match(el('target').textContent, /FF02/);
+  page.timedJson = post;
+  await el('trial').onclick();
+  assert.equal(calls.at(-1), '/api/protocol/trial?instance=102');
+  el('json').value = '{';
+  el('json').oninput();
+  assert.equal(el('save').disabled, true);
+  await el('trial').onclick();
+  assert.equal(calls.length, 4);
+  assert.match(el('msg').textContent, /配置错误/);
+  el('mode').value = 'atk';
+  el('mode').onchange();
+  await el('save').onclick();
+  assert.deepEqual(saved, {protocol:'atk'});
+});

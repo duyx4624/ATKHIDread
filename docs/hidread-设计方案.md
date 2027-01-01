@@ -50,7 +50,7 @@
 
 ## HTTP 接口
 
-下表除配置保存外均使用 GET。日期参数格式为 `YYYY-MM-DD`。
+下表除配置保存和协议操作外均使用 GET。日期参数格式为 `YYYY-MM-DD`。
 
 | 路径 | 用法 |
 |---|---|
@@ -64,9 +64,12 @@
 | `/history?cycle=12` | 按已归档周期起止时刻查采样。正常插拔排除下一周期首点，未知终点的周期保留末次观测。 |
 | `/history.csv?days=7` | 导出滚动窗口的采样 CSV，最多 30 天。 |
 | `/cycles?limit=all` | 充放电状态、已归档记录和续航估算。数字 `limit` 默认 10、最多 100，`all` 返回完整账本。 |
+| `/api/protocol/validate`、`/api/protocol/trial` | POST 协议对象或字符串 `"atk"`，沿用配置写入的本机、来源和 JSON 检查。校验不访问设备。试读通过队列交给采样线程，独立打开和关闭句柄，不推进统计。 |
 | `/api/config` | GET 读取配置。POST 保存后重启，需要本机连接和 `application/json`，若提供 `Origin`，其主机须为回环地址或 `localhost`。 |
 
 默认监听 `127.0.0.1:8731`。配置项及默认值可查 [示例配置](../config.example.json) 与 [Config](../src/config.rs)。
+
+配置中的 `protocol` 缺失或为 `"atk"` 时使用内置 ATK，其他情况见 [JSON v1 示例](../protocol.example.json)。网页启用新协议须单独提交当前实例最近试读成功的协议。匹配参数独立保存。采样、试读和 once 共用 [协议解析](../src/protocol.rs) 及 HID 交换逻辑。
 
 ## HID 协议与实测
 

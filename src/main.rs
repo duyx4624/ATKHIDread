@@ -3,6 +3,7 @@
 
 mod app;
 mod atk;
+mod protocol;
 mod autostart;
 mod backup;
 mod config;
@@ -113,6 +114,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     app.warmup();
 
     let ticker = Arc::clone(&app);
+    let trials = app.trial_queue();
     // 节拍是动态的：读取失败后进入"快速探测"，确认离线或恢复后回到常规节拍
     std::thread::Builder::new()
         .name("hidread-tick".into())
@@ -137,7 +139,15 @@ fn cmd_serve(args: &[String]) -> Result<()> {
                         }
                     }
                 }
-                std::thread::sleep(Duration::from_secs(ticker.next_interval_s()));
+                // 试读可唤醒采样线程，但不推迟下一次计划采样。
+                let next = std::time::Instant::now() + Duration::from_secs(ticker.next_interval_s());
+                while let Some(wait) = next.checked_duration_since(std::time::Instant::now()) {
+                    match trials.recv_timeout(wait) {
+                        Ok(job) => ticker.run_trial(job),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                    }
+                }
                 ticker.tick();
                 tray::refresh();
             }
@@ -199,20 +209,15 @@ fn cmd_once(args: &[String]) -> Result<()> {
     let cfg = Config::load(args)?;
     let (iface, mut dev) = app::open_device(&cfg)?;
     let started = std::time::Instant::now();
-    let reply = dev.exchange(
-        cfg.retries,
-        Duration::from_millis(cfg.read_timeout_ms),
-        Duration::from_millis(cfg.read_deadline_ms),
-    )?;
+    let reply = dev.exchange(&cfg)?;
     let ms = started.elapsed().as_millis();
     let raw = match reply {
-        hid::Exchange::Valid(raw) => raw,
-        hid::Exchange::Invalid(raw) => bail!("无效电量帧：{}", atk::hex(&raw)),
+        hid::Exchange::Valid(raw) | hid::Exchange::Invalid(raw) => raw,
         hid::Exchange::NoReply => {
             bail!("设备没有给出有效回复（鼠标可能已休眠，动一下鼠标再试）")
         }
     };
-    let info = atk::parse(&raw).with_context(|| format!("无效电量帧：{}", atk::hex(&raw)))?;
+    let info = cfg.protocol.parse(&raw).with_context(|| format!("无效电量帧：{}", atk::hex(&raw)))?;
 
     println!(
         "{} 电量 {}%（{}，{}）  {}ms",
@@ -252,23 +257,19 @@ fn cmd_probe(args: &[String]) -> Result<()> {
 
     for iface in targets {
         println!("{}", iface.label());
-        if iface.usage_page != cfg.usage_page || iface.output_len < atk::FRAME_LEN {
+        if iface.usage_page != cfg.usage_page || !cfg.protocol.fits(iface.input_len, iface.output_len) {
             continue;
         }
         match hid::Device::open(iface) {
             Ok(mut dev) => {
-                match dev.exchange(
-                    cfg.retries,
-                    Duration::from_millis(cfg.read_timeout_ms),
-                    Duration::from_millis(cfg.read_deadline_ms),
-                ) {
+                match dev.exchange(&cfg) {
                     Ok(hid::Exchange::Valid(raw)) | Ok(hid::Exchange::Invalid(raw)) => {
-                        let parsed = atk::parse(&raw);
+                        let parsed = cfg.protocol.parse(&raw);
                         println!(
                             "    raw = {}\n    → {:?}{}",
                             atk::hex(&raw),
                             parsed,
-                            if parsed.is_none() { "（校验未通过）" } else { "" }
+                            if parsed.is_err() { "（校验未通过）" } else { "" }
                         );
                     }
                     Ok(hid::Exchange::NoReply) => {

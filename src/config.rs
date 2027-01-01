@@ -61,6 +61,7 @@ pub struct Config {
     /// 插拔防抖：短于此时长的插线/离电视为误操作，不切分周期
     pub cycle_debounce_min: u64,
     pub cycle_dead_hours: u64,
+    pub protocol: crate::protocol::Protocol,
     pub vid: u16,
     pub pids: Vec<u16>,
     pub usage_page: u16,
@@ -89,6 +90,7 @@ impl Default for Config {
             cycle_full_level: 100,
             cycle_debounce_min: 5,
             cycle_dead_hours: 24,
+            protocol: Default::default(),
             vid: DEFAULT_VID,
             pids: vec![WIRELESS_PID, WIRED_PID],
             usage_page: 0xFF02,
@@ -149,7 +151,7 @@ impl Config {
 
     /// `args` 不含程序名与子命令。
     pub fn load(args: &[String]) -> Result<Self> {
-        let mut cfg = Self::load_file_only();
+        let mut cfg = Self::load_file_only()?;
         cfg.apply_env();
         cfg.apply_args(args)?;
 
@@ -190,7 +192,10 @@ impl Config {
         Ok(cfg)
     }
 
-    pub fn apply_json(&mut self, v: &Value) {
+    pub fn apply_json(&mut self, v: &Value) -> Result<()> {
+        if let Some(p) = v.get("protocol") {
+            self.protocol = crate::protocol::Protocol::from_json(p)?;
+        }
         if let Some(s) = v.get("bind").and_then(Value::as_str) {
             self.bind = s.to_string();
         }
@@ -236,6 +241,7 @@ impl Config {
         if let Some(style) = v.get("tray_style").and_then(|v| TrayStyle::deserialize(v).ok()) {
             self.tray_style = style;
         }
+        Ok(())
     }
 
     fn apply_env_port(&mut self, value: &str) {
@@ -338,12 +344,12 @@ impl Config {
     }
 
     /// 只读配置文件（忽略 CLI / 环境变量），设置页编辑的就是这一份。
-    pub fn load_file_only() -> Self {
+    pub fn load_file_only() -> Result<Self> {
         let mut cfg = Config::default();
         if let Some(v) = read_config_file() {
-            cfg.apply_json(&v);
+            cfg.apply_json(&v)?;
         }
-        cfg
+        Ok(cfg)
     }
 
     /// 校验设置页提交的**原始**值。
@@ -360,6 +366,9 @@ impl Config {
         };
 
         Self::check_numbers(v)?;
+        if let Some(p) = obj.get("protocol") {
+            crate::protocol::Protocol::from_json(p)?;
+        }
 
         for key in ["bind", "vid", "usage_page", "data_dir"] {
             if let Some(x) = obj.get(key) {
@@ -461,6 +470,7 @@ impl Config {
     pub fn to_json(&self) -> Value {
         let mut out = self.numbers_json();
         out["bind"] = Value::from(self.bind.clone());
+        out["protocol"] = self.protocol.json();
         out["vid"] = Value::from(format!("{:04X}", self.vid));
         out["pids"] = Value::from(self.pids.iter().map(|p| format!("{p:04X}")).collect::<Vec<_>>());
         out["usage_page"] = Value::from(format!("{:04X}", self.usage_page));
@@ -698,8 +708,8 @@ mod tests {
             "bind":"::1", "vid":"1234", "pids":["ABCD"], "usage_page":"FF01",
             "read_timeout_ms":125, "read_deadline_ms":500, "retries":5, "log_file":"custom.log"
         });
-        c.apply_json(&advanced);
-        c.apply_json(&serde_json::json!({"tick_s":30}));
+        c.apply_json(&advanced).unwrap();
+        c.apply_json(&serde_json::json!({"tick_s":30})).unwrap();
         let saved = c.to_json();
         for (key, value) in advanced.as_object().unwrap() {
             assert_eq!(&saved[key], value);
@@ -707,14 +717,14 @@ mod tests {
         assert_eq!(saved["tick_s"], 30);
         Config::check_raw(&saved).unwrap();
         let mut restored = Config::default();
-        restored.apply_json(&saved);
+        restored.apply_json(&saved).unwrap();
         assert_eq!(restored.to_json(), saved);
         for key in c.numbers_json().as_object().unwrap().keys() {
             for bad in [serde_json::json!(-1), serde_json::json!("5"), Value::from(u64::MAX)] {
                 assert!(Config::check_raw(&serde_json::json!({(key): bad})).is_err());
             }
         }
-        c.apply_json(&serde_json::json!({"port":70000, "tick_s":1, "cycle_full_level":500}));
+        c.apply_json(&serde_json::json!({"port":70000, "tick_s":1, "cycle_full_level":500})).unwrap();
         assert_eq!((c.port, c.tick_s, c.cycle_full_level), (8731, 5, 100));
     }
 
@@ -734,13 +744,13 @@ mod tests {
         for name in ["outline", "flat"] {
             let v = serde_json::json!({"tray_style": name});
             Config::check_raw(&v).unwrap();
-            c.apply_json(&v);
+            c.apply_json(&v).unwrap();
             assert_eq!(c.to_json()["tray_style"], name);
         }
         for bad in [serde_json::json!("classic"), Value::Null, Value::Bool(true)] {
             let v = serde_json::json!({"tray_style": bad});
             assert!(Config::check_raw(&v).is_err());
-            c.apply_json(&v);
+            c.apply_json(&v).unwrap();
             assert_eq!(c.tray_style, TrayStyle::Flat);
         }
     }
@@ -777,7 +787,7 @@ mod tests {
         current.apply_env_port("8731");
         current.apply_args(&["--bind".into(), "127.0.0.1".into()]).unwrap();
         let mut next = Config::default();
-        next.apply_json(&serde_json::json!({"bind":"192.0.2.120","port":8740}));
+        next.apply_json(&serde_json::json!({"bind":"192.0.2.120","port":8740})).unwrap();
         assert_eq!(next.validate(&current).unwrap(), None);
         assert_eq!(next.socket_addr(), "192.0.2.120:8740");
     }
@@ -844,9 +854,9 @@ mod tests {
     #[test]
     fn port_out_of_range_does_not_truncate() {
         let mut c = Config::default();
-        c.apply_json(&serde_json::json!({"port": 65536}));
+        c.apply_json(&serde_json::json!({"port": 65536})).unwrap();
         assert_eq!(c.port, 8731, "越界端口应忽略，而不是截成 0");
-        c.apply_json(&serde_json::json!({"port": 9000}));
+        c.apply_json(&serde_json::json!({"port": 9000})).unwrap();
         assert_eq!(c.port, 9000);
     }
 }

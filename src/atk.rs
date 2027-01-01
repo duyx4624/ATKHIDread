@@ -57,8 +57,11 @@ pub fn is_valid(reply: &[u8]) -> bool {
     if reply.len() < FRAME_LEN || reply[0] != REPORT_ID || reply[1] != CMD_BATTERY {
         return false;
     }
-    let sum: u16 = reply[..16].iter().map(|b| *b as u16).sum::<u16>() + reply[16] as u16;
-    sum & 0xFF == CHECKSUM_BASE
+    sum_valid(&reply[..FRAME_LEN])
+}
+
+pub fn sum_valid(frame: &[u8]) -> bool {
+    frame.iter().copied().fold(0u8, u8::wrapping_add) == CHECKSUM_BASE as u8
 }
 
 /// 解析应答帧；校验失败返回 `None`。
@@ -96,6 +99,19 @@ mod tests {
 
     /// 有线模式实测帧（2026-11-18，PID 11E7，电量 55%，已插线）。
     const WIRED_55: &str = "08 04 00 00 00 02 37 01 0f 5b 00 00 00 00 00 00 a5";
+
+    #[test]
+    fn custom_example_matches_measured_atk_frames() {
+        let example = serde_json::from_str(crate::protocol::EXAMPLE).unwrap();
+        let custom = crate::protocol::Protocol::from_json(&example).unwrap();
+        assert_eq!(custom.request(), request());
+        for frame in [WIRELESS_15, WIRED_55] {
+            let mut raw = bytes(frame);
+            assert_eq!(custom.parse(&raw).unwrap(), parse(&raw).unwrap());
+            raw[8] ^= 1;
+            assert!(custom.parse(&raw).is_err());
+        }
+    }
 
     fn bytes(hex: &str) -> Vec<u8> {
         hex.split_whitespace()

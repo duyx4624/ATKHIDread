@@ -16,10 +16,14 @@
   <div class="card"><div class="k" id="cycle-k">放电周期</div><div class="v" id="cycle" style="font-size:20px">--</div><div class="s" id="cyc">--</div></div>
 </section>
 
-<details class="fold" id="diagnosis" hidden>
-  <summary>设备诊断</summary>
+<button type="button" id="diagnosis" aria-haspopup="dialog" hidden>设备诊断</button>
+<dialog id="diagnosis-dialog" aria-labelledby="diagnosis-heading">
+  <div class="diagnosis-heading">
+    <h2 id="diagnosis-heading">设备诊断</h2>
+    <button type="button" id="diagnosis-close" aria-label="关闭设备诊断">×</button>
+  </div>
   <div class="diagnosis-body">
-    <strong id="diagnosis-title"></strong>
+    <strong id="diagnosis-title">等待首次读取结果</strong>
     <p id="diagnosis-help"></p>
     <details id="hid-options">
       <summary>HID 匹配参数</summary>
@@ -34,8 +38,39 @@
         <span class="msg" id="hid-msg" role="status">正在读取配置…</span>
       </form>
     </details>
+    <details id="protocol-options">
+      <summary>电量协议</summary>
+      <fieldset id="protocol-fields" disabled>
+        <p id="protocol-target"></p>
+        <label>选择协议
+          <select id="protocol-mode">
+            <option value="atk">ATK 电量协议（默认）</option>
+            <option value="custom">自定义 JSON</option>
+          </select>
+        </label>
+        <div id="protocol-custom" hidden>
+          <label>导入本地 JSON <input type="file" id="protocol-file" accept=".json,application/json"></label>
+          <label>协议 JSON<textarea id="protocol-json" rows="11" spellcheck="false" placeholder="粘贴 JSON 或使用下方示例"></textarea></label>
+          <details>
+            <summary>ATK 等价示例与字段说明</summary>
+            <pre id="protocol-example"></pre>
+            <button type="button" id="protocol-fill">将示例填入编辑框</button>
+            <p>version 固定为 1。request 逐字节写两位十六进制，用空格分隔，长度与输出报告一致。报告含 ID，无编号时首字节用 00。reply_len 为应答有效长度，均限 1–1024 字节。</p>
+            <p>偏移从 0 开始。fixed 至少一项，按 offset 匹配 byte。checksum 选 none 仅匹配固定字节，或 atk_sum 要求前 reply_len 字节之和的低八位为 55（十六进制）。</p>
+            <p>level 取 offset 处的无符号单字节，乘 multiply 再除以 divide（均为 1–65535），结果须在 0–100 内，再向下取整。可选 wired_offset 非零字节代表有线，省略按无线处理。</p>
+          </details>
+          <p>仅使用已确认安全的电量查询指令。试读会向设备写入输出报告，错误指令可能更改设备设置。</p>
+        </div>
+        <div class="protocol-actions">
+          <button type="button" id="protocol-validate">校验配置</button>
+          <button type="button" id="protocol-trial">试读一次</button>
+          <button type="button" id="protocol-save">保存并启用</button>
+        </div>
+      </fieldset>
+      <div id="protocol-msg" class="msg" role="status">正在读取配置…</div>
+    </details>
   </div>
-</details>
+</dialog>
 
 <section class="panels">
   <div class="panel week" data-zoom="week">
@@ -193,6 +228,7 @@
   <a href="/daily.csv?days=14">导出每日 CSV</a>
   <a href="/history.csv?days=7">导出历史 CSV</a>
   <a href="/raw">原始帧</a>
+  <button type="button" id="diagnosis-footer" aria-haspopup="dialog">设备诊断</button>
 </footer>
 </div>
 <div id="modal"><div class="modal-box"><h3><span id="modal-title"></span><button id="modal-close" title="关闭">×</button></h3><div id="modal-body"></div></div></div>

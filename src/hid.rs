@@ -31,7 +31,7 @@ use windows::Win32::System::Threading::{
     CreateEventW, ResetEvent, WaitForSingleObject, INFINITE,
 };
 
-use crate::atk;
+use crate::config::Config;
 
 /// 一个 HID 接口的静态信息。
 #[derive(Debug, Clone)]
@@ -305,7 +305,7 @@ impl Device {
                 read,
                 write,
                 event,
-                input_len: iface.input_len.max(atk::FRAME_LEN),
+                input_len: iface.input_len.max(1),
             })
         }
     }
@@ -315,13 +315,11 @@ impl Device {
     /// `deadline` 是**单轮**预算，从清队列那一刻开始计时：清队列、同步写、
     /// 等待应答都算在里面。每次等待的时长还要再夹到剩余预算内——否则一次
     /// `per_read` 长于预算的配置，实际耗时能超出一整个 `per_read`（审查 P2-12）。
-    pub fn exchange(
-        &mut self,
-        retries: u32,
-        per_read: Duration,
-        deadline: Duration,
-    ) -> Result<Exchange> {
-        let request = atk::request();
+    pub fn exchange(&mut self, cfg: &Config) -> Result<Exchange> {
+        let retries = cfg.retries;
+        let per_read = Duration::from_millis(cfg.read_timeout_ms);
+        let deadline = Duration::from_millis(cfg.read_deadline_ms);
+        let request = cfg.protocol.request();
         let mut last: Option<Vec<u8>> = None;
 
         for _ in 0..retries.max(1) {
@@ -340,7 +338,7 @@ impl Device {
                 }
                 match self.read_report(per_read.min(remain)) {
                     Ok(Some(buf)) => {
-                        if atk::parse(&buf).is_some() {
+                        if cfg.protocol.parse(&buf).is_ok() {
                             return Ok(Exchange::Valid(buf));
                         }
                         last = Some(buf);

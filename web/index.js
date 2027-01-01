@@ -11,6 +11,7 @@ async function loadConfig(){
   const auto=document.querySelector('[data-key="autostart"]');
   auto.disabled=auto.indeterminate=true;
   const c=await (await fetch('/api/config',{cache:'no-store'})).json();
+  if(c.protocol)setupProtocol(c);
   if(Array.isArray(c.pids)){
     for(const key of hidKeys)$('hid-'+key).value=key==='pids'?c.pids.join(', '):c[key];
     $('hid-fields').disabled=$('hid-save').disabled=false;
@@ -126,7 +127,7 @@ async function loadStatus(){
     const r=await fetch('/battery',{cache:'no-store',signal:AbortSignal.timeout?.(5000)});
     const b=await r.json();
     batteryStatus=b;
-    renderDiagnosis(b.diagnosis);
+    renderDiagnosis(b.diagnosis,b.battery?.level);
     renderEstimate();
     const lv=b.battery&&b.battery.level;
     $('level').textContent=lv==null?'--':lv;
@@ -210,7 +211,12 @@ $('f').addEventListener('submit',async e=>{
 });
 
 const hidKeys=['vid','pids','usage_page'];
-function renderDiagnosis(reason){
+for(const id of ['diagnosis','diagnosis-footer']){
+  $(id)?.addEventListener('click',()=>$('diagnosis-dialog').showModal());
+}
+$('diagnosis-close')?.addEventListener('click',()=>$('diagnosis-dialog').close());
+
+function renderDiagnosis(reason,level){
   const panel=$('diagnosis');
   const info={
     no_match:['未找到匹配的 HID 接口','请检查接收器或 USB 数据线是否插好，再展开下方参数核对设备。'],
@@ -220,12 +226,8 @@ function renderDiagnosis(reason){
     read_failed:['HID 接口读写失败','请检查设备连接，等待下一次采样重新连接。']
   }[reason];
   panel.hidden=!info;
-  if(!info){
-    panel.open=$('hid-options').open=false;
-    return;
-  }
-  $('diagnosis-title').textContent=info[0];
-  $('diagnosis-help').textContent=info[1];
+  $('diagnosis-title').textContent=info?info[0]:level==null?'等待首次读取结果':'已读到电量 '+level+'%';
+  $('diagnosis-help').textContent=info?info[1]:'';
 }
 
 $('hid-form')?.addEventListener('submit',e=>{
@@ -245,6 +247,102 @@ $('hid-form')?.addEventListener('submit',e=>{
   if(first){first.focus();return;}
   return saveConfig(body,'hid-');
 });
+
+let refreshProtocol;
+function setupProtocol(c){
+  const mode=$('protocol-mode'), editor=$('protocol-json'), group=$('protocol-fields');
+  const msg=$('protocol-msg'), save=$('protocol-save'), file=$('protocol-file');
+  let tested=null;
+  function status(text,error=false){
+    msg.textContent=text;
+    msg.className=error?'msg err':'msg';
+  }
+  function update(){
+    $('protocol-custom').hidden=mode.value==='atk';
+    save.disabled=mode.value==='custom'&&tested!==editor.value;
+  }
+  function changed(){
+    tested=null;
+    update();
+    status(mode.value==='atk'?'保存并启用后切回 ATK。':'试读成功后可保存。导入和校验不会向设备发送查询。');
+  }
+  function candidate(){
+    if(mode.value==='atk')return 'atk';
+    const p=JSON.parse(editor.value);
+    if(!p||typeof p!=='object'||Array.isArray(p))throw Error('请提供 JSON 对象');
+    if(new Blob([JSON.stringify({protocol:p})]).size>65536)throw Error('配置超过 64 KiB');
+    return p;
+  }
+  async function run(action){
+    let protocol;
+    try{protocol=candidate();}catch(e){status('配置错误：'+e.message,true);return;}
+    group.disabled=true;
+    try{
+      if(action==='save'){
+        if(mode.value==='custom'&&tested!==editor.value)return;
+        await saveConfig({protocol},'protocol-');
+        return;
+      }
+      const trial=action==='trial';
+      if(trial)tested=null;
+      status(trial?'正在试读，等待设备应答…':'正在校验…');
+      const suffix=trial?'?instance='+c.instance:'';
+      const result=await timedJson('/api/protocol/'+action+suffix,{
+        method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(protocol)
+      },trial?215000:10000);
+      if(!result.ok){
+        status(result.error+(trial?'。当前协议未更改，可选择 ATK 后保存。':''),true);
+      }else if(trial){
+        tested=editor.value;
+        status('试读成功，电量 '+result.level+'%（'+(result.wired?'有线':'无线')+'）。未写入记录。');
+      }else status('配置校验通过，未访问设备。');
+    }catch(e){status('请求失败：'+e.message,true);}
+    finally{group.disabled=false;update();}
+  }
+  mode.value=c.protocol==='atk'?'atk':'custom';
+  editor.value=mode.value==='custom'?JSON.stringify(c.protocol,null,2):'';
+  function showTarget(){
+    $('protocol-target').textContent='当前生效：'+(c.protocol==='atk'?'ATK':'自定义 JSON')+'。试读目标：'+c.hid_target+'。更改 HID 参数后请先保存并重启。';
+  }
+  showTarget();
+  // 重启清空了服务端试读凭据。只刷新生效信息，保留各表单草稿。
+  refreshProtocol=async savedProtocol=>{
+    tested=null;
+    update();
+    group.disabled=true;
+    try{
+      const next=await timedJson('/api/config',{cache:'no-store'},5000);
+      if(!next.protocol||!next.instance)throw Error();
+      c=next;
+      showTarget();
+      if(!savedProtocol)status(mode.value==='custom'?'服务已重启，请核对目标后重新试读。':'');
+    }catch{
+      status('无法确认当前试读目标，请刷新页面。',true);
+    }finally{group.disabled=false;}
+  };
+  $('protocol-example').textContent=c.protocol_example;
+  $('protocol-fill').onclick=()=>{editor.value=c.protocol_example;changed();};
+  mode.onchange=editor.oninput=changed;
+  file.onchange=async()=>{
+    const f=file.files[0];
+    if(!f)return;
+    tested=null;
+    update();
+    group.disabled=true;
+    try{
+      if(f.size>65536)throw Error('文件超过 64 KiB');
+      editor.value=await f.text();
+      changed();
+      candidate();
+      status('已导入，尚未校验或试读。');
+    }catch(e){status('导入错误：'+e.message,true);}
+    finally{file.value='';group.disabled=false;}
+  };
+  for(const action of ['validate','trial','save'])$('protocol-'+action).onclick=()=>run(action);
+  status('');
+  group.disabled=false;
+  update();
+}
 
 async function saveConfig(body,prefix){
   const save=$(prefix+'save'), msg=$(prefix+'msg');
@@ -283,6 +381,7 @@ async function saveConfig(body,prefix){
         if(jh.ok&&fresh){
           toast('已重启，设置生效');
           msg.textContent=j.autostart_error?'其他设置已生效。'+j.autostart_error:'已生效';
+          if(refreshProtocol)await refreshProtocol(prefix==='protocol-');
           forcePanels=true;
           refreshDashboard(); return;
         }
@@ -886,7 +985,7 @@ const _zoomRaw=_q.get('zoom');
 const _zoom=_zoomRaw==='usage'?'week':_zoomRaw;   // 兼容旧链接
 const _zoomR=_q.get('range');
 if(_zoom)setTimeout(()=>zoom(_zoom,_zoomR),400);
-loadConfig().catch(e=>{ $('hid-msg').textContent='读取配置失败，请刷新重试'; toast('读取配置失败：'+e,true); });
+loadConfig().catch(e=>{ $('protocol-msg').textContent=$('hid-msg').textContent='读取配置失败，请刷新重试'; toast('读取配置失败：'+e,true); });
 document.addEventListener('visibilitychange',()=>{
   forcePanels=true;
   refreshDashboard();

@@ -4,8 +4,8 @@
 //! 设备句柄被单独的锁保护，只有节拍线程持有。
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::sync::{mpsc, Mutex, OnceLock};
+use std::time::Instant;
 
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Duration as CDur, Local};
@@ -15,6 +15,7 @@ use crate::atk;
 use crate::config::{Config, WIRED_PID};
 use crate::cycle::CycleStore;
 use crate::hid;
+use crate::protocol::Protocol;
 use crate::history::{History, Point};
 use crate::session::{business_bounds, business_today, SessionStore};
 use crate::util;
@@ -67,7 +68,7 @@ enum Diagnosis {
 }
 
 enum TickResult {
-    /// 有回复（校验是否通过由 `atk::parse` 再判）。
+    /// 有回复（校验是否通过由当前协议再判）。
     Reply {
         iface: hid::HidIface,
         raw: Vec<u8>,
@@ -100,6 +101,8 @@ fn jitter(base: u64) -> u64 {
     low + rnd % (high - low + 1)
 }
 
+pub type Trial = (Protocol, mpsc::Sender<Value>);
+
 pub struct App {
     pub cfg: Config,
     /// 配置文件里的值（不含 CLI/环境变量覆盖），设置页读写这一份
@@ -108,6 +111,9 @@ pub struct App {
     inner: Mutex<Inner>,
     backup_status: Mutex<String>,
     device: Mutex<Option<Opened>>,
+    trials: OnceLock<mpsc::SyncSender<Trial>>,
+    trial_busy: Mutex<()>,
+    tested_protocol: Mutex<Option<Value>>,
     /// 上一次实际等待的秒数（含抖动），用于盲区补偿的"半拍"
     last_gap_s: AtomicU64,
     /// 首次失败时那个间隔的长度（末次成功 → 首次失败）。
@@ -132,7 +138,7 @@ impl App {
 
     fn build(cfg: Config, readonly: bool) -> Result<Self> {
         let started = Local::now();
-        let settings = Config::load_file_only();
+        let settings = Config::load_file_only()?;
         // 先读周期账本，两个账本都可读后才允许修复会话。
         let cycles = CycleStore::try_load(&cfg)?;
         let sessions = if readonly {
@@ -178,6 +184,9 @@ impl App {
             inner: Mutex::new(inner),
             backup_status: Mutex::new("正在检查备份…".into()),
             device: Mutex::new(None),
+            trials: OnceLock::new(),
+            trial_busy: Mutex::new(()),
+            tested_protocol: Mutex::new(None),
             last_gap_s: AtomicU64::new(0),
             fail_gap_s: AtomicU64::new(0),
         })
@@ -231,7 +240,7 @@ impl App {
         }
 
         // 2. 读设备（不持 inner 锁，最长约 2.4s）
-        let result = self.read_once();
+        let result = Self::read_once(&self.cfg, &mut self.device.lock().unwrap());
 
         self.apply_result(g, now, result);
     }
@@ -241,12 +250,12 @@ impl App {
 
         match result {
             TickResult::Reply { iface, raw, ms } => {
-                let info = match atk::parse(&raw) {
-                    Some(v) => v,
-                    None => {
+                let info = match self.cfg.protocol.parse(&raw) {
+                    Ok(v) => v,
+                    Err(e) => {
                         g.snapshot.present = true;
                         g.snapshot.diagnosis = Some(Diagnosis::NoValidReply);
-                        let msg = format!("无效电量帧：{}", atk::hex(&raw));
+                        let msg = format!("无效电量帧（{e}）：{}", atk::hex(&raw));
                         if g.snapshot.error.as_ref() != Some(&msg) {
                             eprintln!("{msg}");
                         }
@@ -444,11 +453,66 @@ impl App {
         }
     }
 
-    fn read_once(&self) -> TickResult {
-        let mut slot = self.device.lock().unwrap();
+    pub fn trial_queue(&self) -> mpsc::Receiver<Trial> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.trials.set(tx).expect("试读队列只能初始化一次");
+        rx
+    }
 
+    pub fn trial(&self, protocol: Protocol) -> Value {
+        let Ok(_guard) = self.trial_busy.try_lock() else {
+            return json!({"ok":false, "error":"已有试读进行中，请稍后重试"});
+        };
+        let (tx, rx) = mpsc::channel();
+        if let Some(queue) = self.trials.get() {
+            if queue.try_send((protocol, tx)).is_ok() {
+                if let Ok(value) = rx.recv() {
+                    return value;
+                }
+            }
+        }
+        json!({"ok":false, "error":"采样线程不可用"})
+    }
+
+    pub fn run_trial(&self, (protocol, reply): Trial) {
+        // 与采样互斥。关闭旧句柄并丢弃试读句柄，避免两条输入队列缓存对方的回复。
+        let mut slot = self.device.lock().unwrap();
+        *slot = None;
+        let mut cfg = self.cfg.clone();
+        cfg.protocol = protocol;
+        let result = Self::read_once(&cfg, &mut None);
+        let _ = reply.send(self.trial_result(&cfg, result));
+    }
+
+    fn trial_result(&self, cfg: &Config, result: TickResult) -> Value {
+        let mut tested = self.tested_protocol.lock().unwrap();
+        *tested = None;
+        let (reason, error) = match result {
+            TickResult::Reply { raw, .. } => match cfg.protocol.parse(&raw) {
+                Ok(b) => {
+                    *tested = Some(cfg.protocol.json());
+                    return json!({"ok":true, "level":b.level, "wired":b.wired});
+                }
+                Err(e) => ("invalid_reply", format!("应答校验失败：{e}")),
+            },
+            TickResult::NoReply => ("no_reply", "没有收到应答，请移动鼠标唤醒后重试".into()),
+            TickResult::Unavailable(Diagnosis::NoMatch, _) =>
+                ("no_match", "未找到匹配的 HID 接口，请核对设备参数和报告长度".into()),
+            TickResult::Unavailable(Diagnosis::OpenFailed, e) =>
+                ("open_failed", format!("接口打开失败：{e}")),
+            TickResult::Unavailable(_, e) => ("enumeration_failed", format!("枚举失败：{e}")),
+            TickResult::ReadError(e) => ("read_failed", format!("读写失败：{e}")),
+        };
+        json!({"ok":false, "reason":reason, "error":error})
+    }
+
+    pub fn tested(&self, protocol: &Value) -> bool {
+        self.tested_protocol.lock().unwrap().as_ref() == Some(protocol)
+    }
+
+    fn read_once(cfg: &Config, slot: &mut Option<Opened>) -> TickResult {
         if slot.is_none() {
-            match open_target(&self.cfg) {
+            match open_target(cfg) {
                 Ok(opened) => *slot = Some(opened),
                 Err((reason, e)) => return TickResult::Unavailable(reason, format!("{e:#}")),
             }
@@ -456,11 +520,7 @@ impl App {
 
         let opened = slot.as_mut().unwrap();
         let start = Instant::now();
-        let res = opened.dev.exchange(
-            self.cfg.retries,
-            Duration::from_millis(self.cfg.read_timeout_ms),
-            Duration::from_millis(self.cfg.read_deadline_ms),
-        );
+        let res = opened.dev.exchange(cfg);
         let ms = start.elapsed().as_millis() as u64;
 
         match res {
@@ -522,7 +582,9 @@ impl App {
             "unknown"
         };
 
-        let mode = if s.pid == WIRED_PID {
+        let mode = if matches!(self.cfg.protocol, Protocol::Custom(_)) {
+            if s.level.is_none() { "unknown" } else if s.wired { "wired" } else { "wireless" }
+        } else if s.pid == WIRED_PID {
             "wired"
         } else if s.pid == 0 {
             "unknown"
@@ -546,7 +608,7 @@ impl App {
                 "vid": format!("{:04X}", self.cfg.vid),
                 "pid": if s.pid == 0 { Value::Null } else { json!(format!("{:04X}", s.pid)) },
                 "mode": mode,
-                "interface": format!("0x{:04X}/{}B", self.cfg.usage_page, atk::FRAME_LEN),
+                "interface": format!("0x{:04X}/{}B", self.cfg.usage_page, self.cfg.protocol.request().len()),
             },
             "link": {
                 "state": if g.link.online { "online" } else { "offline" },
@@ -805,7 +867,7 @@ fn open_target(cfg: &Config) -> Result<Opened, (Diagnosis, anyhow::Error)> {
             i.vid == cfg.vid
                 && cfg.pids.contains(&i.pid)
                 && i.usage_page == cfg.usage_page
-                && i.output_len >= atk::FRAME_LEN
+                && cfg.protocol.fits(i.input_len, i.output_len)
         })
         .collect();
 
@@ -817,8 +879,8 @@ fn open_target(cfg: &Config) -> Result<Opened, (Diagnosis, anyhow::Error)> {
         )));
     }
 
-    // 插着线时优先有线接口：无线接口可能仍在，但不会给出有效帧
-    cands.sort_by_key(|i| if i.pid == WIRED_PID { 0 } else { 1 });
+    // ATK 插着线时优先有线接口：无线接口可能仍在，但不会给出有效帧
+    cands.sort_by_key(|i| i.pid != WIRED_PID);
     let iface = cands.remove(0);
     let dev = hid::Device::open(&iface).map_err(|e| (Diagnosis::OpenFailed, e))?;
     Ok(Opened { iface, dev })
@@ -847,6 +909,19 @@ mod tests {
             raw, ms: 1,
         };
         let valid = || reply(vec![8,4,0,0,0,2,15,0,14,138,0,0,0,0,0,0,160]);
+        let mut candidate = cfg.clone();
+        let p: Value = serde_json::from_str(crate::protocol::EXAMPLE).unwrap();
+        candidate.protocol = Protocol::from_json(&p).unwrap();
+        assert_eq!(app.trial_result(&candidate, valid())["level"], 15);
+        assert!(app.tested(&p));
+        assert_eq!(app.trial_result(&candidate, reply(vec![0;17]))["reason"], "invalid_reply");
+        assert!(!app.tested(&p));
+        assert_eq!(app.trial_result(&candidate, TickResult::NoReply)["reason"], "no_reply");
+        assert_eq!(app.cfg.protocol.json(), "atk");
+        assert!(!cfg.session_state_path().exists());
+        assert!(!cfg.cycle_state_path().exists());
+        assert!(!cfg.history_path(Local::now().date_naive()).exists());
+        assert_eq!(app.battery_json().1["battery"]["level"], Value::Null);
         assert_eq!(app.battery_json().1["diagnosis"], Value::Null);
         for (reason, code) in [(Diagnosis::NoMatch, "no_match"), (Diagnosis::OpenFailed, "open_failed"),
                                (Diagnosis::EnumerationFailed, "enumeration_failed")] {

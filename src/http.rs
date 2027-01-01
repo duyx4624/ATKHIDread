@@ -1,6 +1,6 @@
 //! 本地 HTTP 接口 + 设置页。
 //!
-//! 读接口只碰内存/磁盘，不触发 HID；写接口只有 `POST /api/config` 一个，
+//! GET 只读快照。协议校验不访问设备，显式试读通过队列交给采样线程。
 //! 保存后由服务自己重启，让每一项设置都按同一套语义生效。
 
 use std::collections::HashMap;
@@ -70,7 +70,7 @@ fn handle(mut request: Request, app: &App) {
     let (route, q) = split_query(&path);
     let method = request.method().clone();
 
-    let response = if method == Method::Post && route == "/api/config" {
+    let response = if method == Method::Post && matches!(route, "/api/config" | "/api/protocol/validate" | "/api/protocol/trial") {
         if crate::SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
             // 重启已排队：这个进程的响应随时可能发不出去，让它明确拒绝，
             // 而不是把请求吞掉让前端干等
@@ -91,11 +91,19 @@ fn handle(mut request: Request, app: &App) {
             )
         } else {
             let mut body = String::new();
-            let _ = request
-                .as_reader()
-                .take(64 * 1024)
-                .read_to_string(&mut body);
-            save_config(app, &body)
+            let read = request.as_reader().take(65537).read_to_string(&mut body);
+            if read.is_err() || body.len() > 65536 {
+                json_resp(400, &json!({"ok":false, "error":"请求须为 64 KiB 以内的 UTF-8 JSON"}))
+            } else if route == "/api/config" {
+                save_config(app, &body)
+            } else if route == "/api/protocol/trial" && q.get("instance").is_some_and(|id| {
+                id.parse::<i64>().ok() != Some(app.started.timestamp_millis())
+            }) {
+                // 旧标签页展示的设备可能已经改变，不能向新目标发送旧指令。
+                json_resp(409, &json!({"ok":false,"error":"服务已重启，请刷新页面并核对试读目标"}))
+            } else {
+                protocol_action(app, &body, route == "/api/protocol/trial")
+            }
         }
     } else if method != Method::Get {
         json_resp(405, &json!({"error": "只支持 GET"}))
@@ -200,7 +208,7 @@ fn handle(mut request: Request, app: &App) {
                 &json!({"error": "未知路径", "paths": [
                     "/", "/battery", "/health", "/raw", "/sessions", "/daily",
                     "/history", "/history.csv", "/daily.csv", "/cycles",
-                    "/week", "/api/config"
+                    "/week", "/api/config", "/api/protocol/validate", "/api/protocol/trial"
                 ]}),
             ),
         }
@@ -280,8 +288,23 @@ fn remote_is_local(req: &Request) -> bool {
         .unwrap_or(false)
 }
 
+fn protocol_action(app: &App, body: &str, trial: bool) -> Body {
+    let parsed = serde_json::from_str::<Value>(body)
+        .map_err(anyhow::Error::from)
+        .and_then(|v| crate::protocol::Protocol::from_json(&v));
+    match parsed {
+        Err(e) => json_resp(400, &json!({"ok":false,"error":format!("配置错误：{e}")})),
+        Ok(p) if trial => json_resp(200, &app.trial(p)),
+        Ok(_) => json_resp(200, &json!({"ok":true})),
+    }
+}
+
 fn config_json(app: &App) -> Value {
     let mut v = app.settings.to_json();
+    v["instance"] = json!(app.started.timestamp_millis());
+    v["protocol_example"] = json!(crate::protocol::EXAMPLE);
+    v["hid_target"] = json!(format!("VID {:04X} · PID {} · UsagePage {:04X}", app.cfg.vid,
+        app.cfg.pids.iter().map(|p| format!("{p:04X}")).collect::<Vec<_>>().join(", "), app.cfg.usage_page));
     // 文件里可能是相对路径，这里给出实际生效的绝对路径
     v["data_dir_effective"] = json!(app.cfg.data_dir.display().to_string());
     with_autostart(v, autostart::status(), None)
@@ -335,8 +358,17 @@ fn save_config(app: &App, body: &str) -> Body {
         return json_resp(400, &json!({"ok": false, "error": format!("{e}")}));
     }
 
+    if let Some(p) = v.get("protocol") {
+        if p.is_object() && p != &app.settings.protocol.json()
+            && (!app.tested(p) || v.as_object().unwrap().len() != 1)
+        {
+            return json_resp(400, &json!({"ok":false,"error":"请先对当前设备试读成功，再单独保存该协议"}));
+        }
+    }
     let mut next = app.settings.clone();
-    next.apply_json(&v);
+    if let Err(e) = next.apply_json(&v) {
+        return json_resp(400, &json!({"ok":false, "error":format!("配置错误：{e}")}));
+    }
 
     let next_url = match next.validate(&app.cfg) {
         Ok(url) => url,
@@ -361,7 +393,7 @@ fn save_config(app: &App, body: &str) -> Body {
     let requested = v.get("autostart").and_then(Value::as_bool);
     // 诊断面板只调整设备匹配，不迁移已有自启命令。
     let hid_only = v.as_object().is_some_and(|obj| {
-        obj.keys().all(|k| matches!(k.as_str(), "vid" | "pids" | "usage_page"))
+        obj.keys().all(|k| matches!(k.as_str(), "vid" | "pids" | "usage_page" | "protocol"))
     });
     let update = match autostart_update(&current, requested, changed && !hid_only) {
         Ok(update) => update,

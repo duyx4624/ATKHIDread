@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "request": "08 04 00 00 00 00 00 00 00 00 00 00 00 00 00 00 49",
+  "reply_len": 17,
+  "fixed": [{"offset": 0, "byte": "08"}, {"offset": 1, "byte": "04"}],
+  "checksum": "atk_sum",
+  "level": {"offset": 6, "multiply": 1, "divide": 1},
+  "wired_offset": 7
+}

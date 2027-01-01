@@ -7,6 +7,7 @@
   "cycle_full_level": 100,
   "cycle_debounce_min": 5,
   "cycle_dead_hours": 24,
+  "protocol": "atk",
   "vid": "373B",
   "pids": [
     "11D9",
